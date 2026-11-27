@@ -1,0 +1,1702 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>diskview</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f7f5; --surface: #ffffff; --raised: #fbfbfa; --fg: #18181b; --muted: #71717a; --faint: #a1a1aa;
+    --line: #e4e4e7; --line-strong: #d4d4d8; --accent: #2563eb; --accent-soft: #dbeafe;
+    --grow: #c2410c; --shrink: #15803d; --hatch: #d4d4d8; --danger-hatch: #f1b4b4;
+    --key-border: #b4b4bb;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --shadow: 0 1px 2px rgba(0,0,0,.05), 0 8px 24px rgba(0,0,0,.08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f0f11; --surface: #17171a; --raised: #1c1c20; --fg: #f4f4f5; --muted: #a1a1aa; --faint: #71717a;
+            --line: #27272a; --line-strong: #3f3f46; --accent: #60a5fa; --accent-soft: #1e3a5f;
+            --grow: #fb923c; --shrink: #4ade80; --hatch: #3f3f46; --danger-hatch: #7f2a2a; --key-border: #5b5b63;
+            --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.5); }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Inter, sans-serif; background: var(--bg); color: var(--fg);
+         display: grid; grid-template-rows: auto auto 1fr auto; overflow: hidden; }
+  button { font: inherit; color: inherit; }
+
+  /* ── Top bar: where you are and what the scan is doing ── */
+  .bar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--line); min-width: 0; }
+  .brand { font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
+  .history { display: inline-flex; gap: 2px; }
+  .nav-button { width: 28px; height: 28px; border: 1px solid var(--line); background: var(--raised); border-radius: 7px; cursor: pointer;
+                font-size: 18px; line-height: 1; color: var(--fg); display: inline-flex; align-items: center; justify-content: center; }
+  .nav-button:hover:not(:disabled) { border-color: var(--line-strong); background: var(--surface); }
+  .nav-button:disabled { opacity: .35; cursor: default; }
+  .crumbs { display: flex; align-items: center; min-width: 0; flex: 1; overflow: hidden; font-family: var(--mono); font-size: 12.5px; }
+  .crumbs button { border: 0; background: none; padding: 3px 4px; border-radius: 5px; cursor: pointer; color: var(--muted); white-space: nowrap; }
+  .crumbs button:hover { background: var(--bg); color: var(--fg); }
+  .crumbs button.here { color: var(--fg); font-weight: 600; }
+  .crumbs .slash { color: var(--faint); padding: 0 1px; }
+  .icon-button { border: 1px solid var(--line); background: var(--raised); border-radius: 7px; padding: 4px 9px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+  .icon-button:hover { border-color: var(--line-strong); background: var(--surface); }
+  kbd, .key { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 20px; padding: 0 6px;
+              font: 600 11.5px/1 system-ui, -apple-system, "Segoe UI", sans-serif; letter-spacing: .01em; color: var(--fg);
+              background: var(--surface); border: 1px solid var(--key-border); border-bottom-width: 2px; border-radius: 5px; white-space: nowrap; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; border-radius: 999px; background: var(--bg); border: 1px solid var(--line); white-space: nowrap; color: var(--muted); }
+  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--shrink); }
+  .pill.live .dot { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+  .pill.snapshot .dot { background: var(--grow); }
+  .pill.live, .pill.done { color: var(--fg); }
+  @keyframes pulse { 50% { opacity: .35; } }
+
+  /* ── Summary: the current folder against its parent, the scan and the disk ── */
+  .summary { display: grid; grid-template-columns: repeat(7, minmax(0, auto)) 1fr; gap: 0 28px; align-items: end; padding: 12px 16px 12px; background: var(--surface); border-bottom: 1px solid var(--line); }
+  .stat .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .stat .value { font-size: 20px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .stat .value small { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .grow { color: var(--grow); } .shrink { color: var(--shrink); }
+  .diskbar { align-self: center; justify-self: stretch; min-width: 160px; }
+  .diskbar .track { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--bg); border: 1px solid var(--line); }
+  .diskbar .here { background: var(--accent); } .diskbar .used { background: var(--line-strong); }
+  .diskbar .legend { display: flex; justify-content: space-between; gap: 8px; margin-top: 5px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .diskbar .legend b { color: var(--fg); font-weight: 600; }
+
+  /* ── Main: map and panel ── */
+  main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 26vw); min-height: 0; }
+  .map-wrap { margin: 12px; min-height: 0; border-radius: 10px; overflow: hidden; background: var(--surface); box-shadow: var(--shadow);
+              display: grid; grid-template-rows: auto minmax(0, 1fr); }
+  canvas { display: block; width: 100%; height: 100%; }
+  .toolbar { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  .toolbar .hint { flex: 1; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .segmented { display: inline-flex; align-items: center; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
+  .segmented button { border: 0; background: none; padding: 3px 11px; border-radius: 6px; cursor: pointer; color: var(--muted); font-weight: 550; }
+  .segmented button.active { background: var(--surface); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+  .segmented .segment-label { color: var(--muted); font-size: 12px; padding: 0 6px 0 8px; }
+  .panel { display: grid; grid-template-rows: auto auto 1fr; min-height: 0; border-left: 1px solid var(--line); background: var(--surface); }
+  .tabs { display: flex; gap: 4px; padding: 10px 12px 0; }
+  .tabs button { border: 0; background: none; padding: 6px 10px; border-radius: 7px 7px 0 0; cursor: pointer; color: var(--muted); font-weight: 550; }
+  .tabs button.active { color: var(--fg); box-shadow: inset 0 -2px 0 var(--accent); }
+  .filter { padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .filter input { width: 100%; padding: 6px 10px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font: inherit; outline: none; }
+  .filter input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .list { overflow: auto; min-height: 0; padding: 4px 0 12px; }
+  .row { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto auto; gap: 0 10px; align-items: center; padding: 5px 12px; cursor: pointer; border-left: 2px solid transparent; }
+  .row:hover { background: var(--raised); }
+  .row.selected { background: var(--accent-soft); border-left-color: var(--accent); }
+  .row .swatch { width: 10px; height: 10px; border-radius: 3px; }
+  .row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .name.dir::after { content: "/"; color: var(--faint); }
+  .row .size { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+  .row .pct { font-variant-numeric: tabular-nums; color: var(--muted); text-align: right; width: 52px; }
+  .row .meter { grid-column: 2 / -1; height: 3px; margin-top: 4px; background: var(--bg); border-radius: 2px; overflow: hidden; }
+  .row .meter span { display: block; height: 100%; border-radius: 2px; }
+  .row .sub { grid-column: 2 / -1; font-size: 11.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 0 8px; font-variant-numeric: tabular-nums; }
+  .row .sub > span { white-space: nowrap; }
+  .row .sub .busy { color: var(--accent); font-weight: 600; }
+  .row .folder { grid-column: 2 / -1; font: 11.5px var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; }
+  .empty { padding: 24px 12px; color: var(--muted); }
+
+  /* ── Selection: the item you act on ── */
+  .details { display: flex; align-items: center; gap: 10px; padding: 9px 16px; background: var(--surface); border-top: 1px solid var(--line); min-width: 0; }
+  .details .path { flex: 1; min-width: 0; font: 12.5px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+  .details .meta { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+  .tip { position: fixed; pointer-events: none; z-index: 20; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; box-shadow: var(--shadow); max-width: 460px; display: none; }
+  .tip .path { font: 12px var(--mono); overflow-wrap: anywhere; }
+  .tip .meta { margin-top: 4px; color: var(--muted); font-variant-numeric: tabular-nums; display: grid; grid-template-columns: max-content max-content; gap: 1px 14px; }
+  .tip .meta b { color: var(--fg); font-weight: 600; }
+  .tip .note { margin-top: 5px; color: var(--muted); font-size: 11.5px; }
+  .tip.short { padding: 5px 9px; font-size: 12px; }
+  .tip.short .path { font: inherit; }
+  .menu { position: fixed; z-index: 30; background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 4px; box-shadow: var(--shadow); display: none; min-width: 220px; }
+  .menu button { display: flex; justify-content: space-between; width: 100%; border: 0; background: none; padding: 6px 10px; border-radius: 6px; cursor: pointer; text-align: left; }
+  .menu button:hover { background: var(--accent-soft); }
+  .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
+  .toast { position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%) translateY(10px); background: var(--fg); color: var(--bg); padding: 8px 14px; border-radius: 8px; opacity: 0; transition: .18s; pointer-events: none; max-width: 80vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; z-index: 40; font-size: 12.5px; }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .help { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; align-items: center; justify-content: center; z-index: 50; }
+  .help .card { background: var(--surface); border-radius: 12px; padding: 18px 22px; box-shadow: var(--shadow); min-width: 340px; }
+  .help h3 { margin: 0 0 10px; font-size: 14px; }
+  .help .grid { display: grid; grid-template-columns: auto 1fr; gap: 9px 18px; align-items: center; font-size: 13.5px; }
+  .help .grid > span:nth-child(odd) { display: inline-flex; gap: 5px; align-items: center; color: var(--muted); }
+
+  @media (max-width: 900px) {
+    .summary { grid-template-columns: repeat(3, auto); gap: 8px 20px; }
+    .diskbar { grid-column: 1 / -1; }
+    main { grid-template-columns: 1fr; grid-template-rows: 55vh minmax(0, 1fr); }
+    .panel { border-left: 0; border-top: 1px solid var(--line); }
+    .brand { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="bar">
+  <span class="brand">diskview</span>
+  <span class="history">
+    <button class="nav-button" id="back" data-tip="Back (Alt+←)" aria-label="Back">‹</button>
+    <button class="nav-button" id="forward" data-tip="Forward (Alt+→)" aria-label="Forward">›</button>
+  </span>
+  <nav class="crumbs" id="crumbs" aria-label="Path"></nav>
+  <button class="icon-button" id="copy-here" data-tip="Copy this folder's absolute path">Copy path <kbd>C</kbd></button>
+  <span class="pill" id="scan"><span class="dot"></span><span id="scan-text">connecting…</span></span>
+  <button class="icon-button" id="help-button" data-tip="Keyboard shortcuts">Shortcuts <kbd>?</kbd></button>
+</div>
+
+<section class="summary">
+  <div class="stat"><div class="label">This folder</div><div class="value" id="s-size">–</div></div>
+  <div class="stat"><div class="label">Of parent</div><div class="value" id="s-parent">–</div></div>
+  <div class="stat"><div class="label">Of scanned</div><div class="value" id="s-total">–</div></div>
+  <div class="stat"><div class="label">Of disk</div><div class="value" id="s-disk">–</div></div>
+  <div class="stat"><div class="label">Files</div><div class="value" id="s-files">–</div></div>
+  <div class="stat" id="s-change-wrap"><div class="label">Since snapshot</div><div class="value" id="s-change">–</div></div>
+  <div class="stat" id="s-unreadable-wrap" data-tip="diskview couldn't list these folders as your user. Run it with sudo to include them."><div class="label">Can't read</div><div class="value grow" id="s-unreadable">–</div></div>
+  <div class="diskbar"><div class="track"><span class="here" id="d-here"></span><span class="used" id="d-used"></span></div>
+    <div class="legend"><span id="d-left"></span><span id="d-right"></span></div></div>
+</section>
+
+<main>
+  <div class="map-wrap">
+    <div class="toolbar">
+      <div class="segmented" id="view-switch" role="group" aria-label="View">
+        <button data-view="map" data-tip="Map: area is size (V)">Map</button><button data-view="icicle" data-tip="Icicle: levels as rows, width is size (V)">Icicle</button>
+      </div>
+      <span class="hint" id="view-hint"></span>
+      <div class="segmented" id="detail-switch" role="group" aria-label="Detail">
+        <span class="segment-label">Detail</span>
+        <button data-detail="1" data-tip="Less detail (−)">1</button><button data-detail="2" data-tip="Detail 2">2</button><button data-detail="3" data-tip="More detail (+)">3</button>
+      </div>
+    </div>
+    <canvas id="map" aria-label="Disk usage"></canvas>
+  </div>
+  <div class="panel">
+    <div class="tabs" role="tablist">
+      <button class="active" id="tab-contents" role="tab">Contents</button>
+      <button id="tab-largest" role="tab">Largest files</button>
+    </div>
+    <div class="filter"><input id="filter" placeholder="Filter by name — press /" autocomplete="off" spellcheck="false"></div>
+    <div class="list" id="list"></div>
+  </div>
+</main>
+
+<footer class="details">
+  <span class="path" id="sel-path"></span>
+  <span class="meta" id="sel-meta"></span>
+  <button class="icon-button" id="sel-copy">Copy path <kbd>C</kbd></button>
+  <button class="icon-button" id="sel-quoted" data-tip="Copy as a shell-quoted argument">Quoted <kbd>Shift C</kbd></button>
+  <button class="icon-button" id="sel-open">Open <kbd>Enter</kbd></button>
+  <button class="icon-button" id="sel-rescan" data-tip="Scan this folder again">Rescan <kbd>R</kbd></button>
+</footer>
+
+<div class="tip" id="tip"></div>
+<div class="menu" id="menu"></div>
+<div class="toast" id="toast"></div>
+<div class="help" id="help"><div class="card">
+  <h3>Keyboard</h3>
+  <div class="grid">
+    <span><kbd>↓</kbd> <kbd>↑</kbd> or <kbd>J</kbd> <kbd>K</kbd></span><span>Select the next or previous item</span>
+    <span><kbd>Enter</kbd> <kbd>→</kbd> <kbd>L</kbd></span><span>Open the selected folder</span>
+    <span><kbd>Backspace</kbd> <kbd>←</kbd> <kbd>H</kbd></span><span>Up one level</span>
+    <span><kbd>C</kbd></span><span>Copy the selected item's absolute path</span>
+    <span><kbd>Shift C</kbd></span><span>Copy it shell-quoted</span>
+    <span><kbd>R</kbd></span><span>Rescan the selected folder</span>
+    <span><kbd>/</kbd></span><span>Filter by name</span>
+    <span><kbd>F</kbd></span><span>Largest files below this folder</span>
+    <span><kbd>G</kbd></span><span>Go to the top</span>
+    <span><kbd>Alt ←</kbd> <kbd>Alt →</kbd></span><span>Back and forward through folders you opened</span>
+    <span><kbd>V</kbd></span><span>Switch between map and icicle</span>
+    <span><kbd>+</kbd> <kbd>−</kbd></span><span>More or less detail</span>
+    <span><kbd>Esc</kbd></span><span>Clear the filter, close menus</span>
+    <span>Double-click</span><span>Open a folder in the map</span>
+    <span>Right-click</span><span>Copy and other actions</span>
+  </div>
+</div></div>
+
+<script>
+// ─── The Page ───────────────────────────────────────────────────────────────
+//
+// The page shows one folder at a time: a map or an icicle of its contents on
+// the left, and a list of them on the right. It asks the server for the
+// folder with five levels of contents (`load`), lays out the view (`render`),
+// and polls for changes: fast while a rescan it asked for is pending, every
+// second while a scan runs, and every ten seconds otherwise. Every answer
+// carries the status of the scans; the tree comes only when it changed.
+//
+// Opening a folder doesn't wait for the server when the page already has
+// it. The page keeps the answers it got, draws a folder from them at once,
+// and fetches a folder ahead when the pointer rests on it; see Kept Answers
+// And Prefetching.
+//
+// Folders and files are named by their absolute paths everywhere: in
+// requests, in the selection and in the browser's history. The selection is
+// the item the keyboard, the details bar and the menu act on; with nothing
+// selected, they act on the folder in view.
+
+const PALETTE = ['#4e79a7', '#f28e2b', '#e15759', '#76b7b2', '#59a14f', '#edc948', '#b07aa1', '#ff9da7', '#9c755f', '#86bcb6',
+                 '#d37295', '#a0cbe8', '#ffbe7d', '#8cd17d', '#b6992d', '#499894'];
+
+const stored = key => { try { return localStorage.getItem(`diskview.${key}`); } catch { return null; } };
+const store = (key, value) => { try { localStorage.setItem(`diskview.${key}`, value); } catch {} };
+
+const state = {
+  // ── The Folder In View ──
+  path: null,        // the folder asked for; the server's answer names the one it found
+  tree: null,        // the server's last tree for it: { ancestors, path, node }
+  status: null,      // the server's last status, which every answer carries
+  items: [],         // the folder's contents, from `viewItems`
+  rects: [],         // the boxes the view laid out for them
+  rows: [],          // the list's rows, each with the item or file it shows
+  order: new Map(),  // each folder's children's order, by path and name; see `keepOrder`
+
+  // ── Choices ──
+  view: stored('view') === 'icicle' ? 'icicle' : 'map',
+  detail: clampDetail(Number(stored('detail')) || 2),
+  selected: null,    // the selected item's path
+  hovered: null,     // the path of the item under the pointer
+  tab: 'contents',
+  filter: '',
+
+  // ── Requests ──
+  loads: 0,          // numbers each tree request, so an older answer arriving late is dropped
+  timer: null,
+  answers: new Map(),   // path → { version, tree }: the whole answers kept; see `remember`
+  fetches: new Map(),   // path → the running fetch of its whole tree; see `fetchTree`
+  prefetchPath: null,   // the folder the pointer or the selection rests on; see `prefetchSoon`
+  prefetchTimer: null,
+  prefetching: null,    // the one prefetch running; see `prefetch`
+  historyTimer: null,
+  largest: null,     // { path, version, files }: the largest files last fetched
+  largestLoading: null,
+  rescan: null,      // { path, request } while a rescan this page asked for is pending
+  rescanned: null,   // the report of the last one finished, with when its marks end
+
+  // ── Drawing ──
+  canvasSize: null,
+  frame: 0,
+};
+
+const $ = id => document.getElementById(id);
+const canvas = $('map');
+const context = canvas.getContext('2d');
+const list = $('list');
+let theme = null;
+
+// ─── Loading ────────────────────────────────────────────────────────────────
+
+async function load() {
+  const request = ++state.loads;
+
+  // A poll of the folder in view says which version of the tree it has, and
+  // the server answers with the status alone while that version is current.
+  // A preview has no version of its own; it waits for the folder's answer.
+  const tree = state.tree;
+  const known = tree && tree.path === state.path && !tree.isPreview ? state.status.version : null;
+
+  let answer;
+  try {
+    answer = await fetchTree(state.path, known);
+  } catch {
+    // The server is restarting or refused; the page keeps what it shows.
+    if (request === state.loads) schedule(3000);
+    return;
+  }
+  if (request !== state.loads) return;
+
+  const { ancestors, path, node, unchanged, ...status } = answer;
+  state.status = status;
+  forgetStaleAnswers();
+  const hasEndedRescan = checkRescan(status);
+
+  if (!unchanged) {
+    // A folder that no longer exists is answered with its nearest existing
+    // folder, which then replaces it in the history entry.
+    if (path !== state.path) history.replaceState({ path, selected: state.selected }, '', hashFor(path));
+    state.path = path;
+
+    const isScanning = Boolean(status.scan) || Boolean(state.rescan);
+    const order = new Map();
+    keepOrder(node, path, isScanning ? state.order : new Map(), order);
+    state.order = order;
+    showTree({ ancestors, path, node });
+  } else {
+    if (hasEndedRescan) render();
+    renderHeader();
+  }
+  schedule(state.rescan ? 200 : status.scan ? 1000 : 10000);
+}
+
+function schedule(delay) { clearTimeout(state.timer); state.timer = setTimeout(load, delay); }
+
+// `showTree` puts a tree in view and draws it: the folder's own answer, or
+// a preview of it until that arrives.
+function showTree(tree) {
+  state.tree = tree;
+  updateHistoryButtons();
+  render();
+  renderHeader();
+}
+
+// `keepOrder` sorts every folder's children in the order they had in the
+// last answer while a scan runs, so boxes grow in place instead of jumping
+// around; children new since then go last. It records the order it leaves
+// in `next`, by folder path and child name.
+function keepOrder(node, path, previous, next) {
+  const children = node.children;
+  if (!children) return;
+  const rank = previous.get(path);
+  if (rank) {
+    const position = child => rank.get(child.name) ?? rank.size;
+    children.sort((a, b) => position(a) - position(b) || b.bytes - a.bytes);
+  }
+  next.set(path, new Map(children.map((child, index) => [child.name, index])));
+  for (const child of children) keepOrder(child, joinPath(path, child.name), previous, next);
+}
+
+// ─── Kept Answers And Prefetching ───────────────────────────────────────────
+//
+// Over SSH or a slow link, every request waits a round trip or two, so the
+// page keeps the whole answers it got and draws from them first. An answer
+// is good while its version is current; see `isCurrentVersion`.
+//
+// A folder inside a kept answer is drawn from it as a preview until its own
+// answer arrives. A preview has a level less for every level between the
+// two, and lists only the larger items below the answer's first level.
+
+const ANSWERS_MAX = 100;
+const PREFETCH_DELAY_MS = 100;
+
+// `fetchTree` asks for `path`'s tree, or for the status alone while
+// `version` is the tree's version. Requests for a whole tree share one fetch
+// per path, so opening a folder whose prefetch is still running waits for
+// that answer instead of asking again.
+function fetchTree(path, version = null) {
+  const isWhole = version === null;
+  if (isWhole && state.fetches.has(path)) return state.fetches.get(path);
+
+  const fetching = fetch(apiUrl('tree', { path, version })).then(async response => {
+    if (!response.ok) throw new Error(await response.text());
+    const answer = await response.json();
+    remember(answer);
+    return answer;
+  });
+  if (isWhole) {
+    state.fetches.set(path, fetching);
+    fetching.finally(() => state.fetches.delete(path)).catch(() => {});
+  }
+  return fetching;
+}
+
+// `remember` keeps a whole answer in place of the folder's older one. Past
+// `ANSWERS_MAX`, the answer kept longest goes.
+function remember(answer) {
+  if (answer.unchanged || answer.scan?.live) return;
+  const { ancestors, path, node, version } = answer;
+  state.answers.delete(path);
+  state.answers.set(path, { version, tree: { ancestors, path, node } });
+  if (state.answers.size > ANSWERS_MAX) state.answers.delete(state.answers.keys().next().value);
+}
+
+// A version is current while it is the status's own. A live scan changes
+// the tree without a new version, so during one no version is current; the
+// server answers a poll by the same rule.
+const isCurrentVersion = version => !state.status.scan?.live && version === state.status.version;
+
+const isCurrent = kept => Boolean(kept) && isCurrentVersion(kept.version);
+
+// Versions only grow, so an answer older than the status shows a tree that
+// is gone. A newer one, from a prefetch, is good once the status catches up.
+function forgetStaleAnswers() {
+  const status = state.status;
+  for (const [path, kept] of state.answers) {
+    if (status.scan?.live || kept.version < status.version) state.answers.delete(path);
+  }
+}
+
+// `keptTree` returns `path`'s tree from the kept answers: its own answer,
+// or else a preview cut from the nearest answer above it.
+function keptTree(path) {
+  if (!state.status) return null;
+  const own = state.answers.get(path);
+  if (isCurrent(own)) return own.tree;
+
+  let above = path;
+  while (above !== '/') {
+    above = dirName(above);
+    const kept = state.answers.get(above);
+    if (isCurrent(kept)) return previewBelow(kept.tree, path);
+  }
+  return null;
+}
+
+// `previewBelow` cuts the tree of `path`, a folder below `tree`'s, out of
+// `tree`. It returns null when the answer doesn't have that folder's
+// contents: it leaves out small folders below its first level, and sends
+// its last level without contents.
+function previewBelow(tree, path) {
+  const ancestors = [...tree.ancestors];
+  let node = tree.node, nodePath = tree.path;
+  for (const name of path.slice(tree.path.length).split('/').filter(Boolean)) {
+    ancestors.push({ bytes: node.bytes, name: node.name, path: nodePath });
+    node = (node.children || []).find(child => child.name === name && isFolder(child));
+    if (!node) return null;
+    nodePath = joinPath(nodePath, name);
+  }
+  return node.children ? { ancestors, path: nodePath, node, isPreview: true } : null;
+}
+
+// `prefetchSoon` fetches the folder the pointer or the selection rests on,
+// once it has rested there for `PREFETCH_DELAY_MS`; moving on within that
+// time fetches nothing. Null cancels.
+function prefetchSoon(path) {
+  if (path === state.prefetchPath) return;
+  state.prefetchPath = path;
+  clearTimeout(state.prefetchTimer);
+  if (path !== null) state.prefetchTimer = setTimeout(() => prefetch(path), PREFETCH_DELAY_MS);
+}
+
+// `prefetch` runs one prefetch at a time: the server answers one request at
+// a time, so prefetches queued behind each other would delay the folder
+// opened next. When one ends, the folder the pointer rests on then follows.
+// Nothing is kept during a live scan, so nothing is fetched ahead either.
+function prefetch(path) {
+  if (state.prefetching || state.status.scan?.live || isCurrent(state.answers.get(path))) return;
+  state.prefetching = fetchTree(path).catch(() => {}).finally(() => {
+    state.prefetching = null;
+    if (state.prefetchPath !== null && state.prefetchPath !== path) prefetch(state.prefetchPath);
+  });
+}
+
+// ─── Rendering ──────────────────────────────────────────────────────────────
+
+// `render` lays out the view for the current tree and redraws everything
+// that shows it.
+function render() {
+  if (!state.tree) return;
+  state.items = viewItems();
+  relayout();
+  renderList();
+  renderDetails();
+}
+
+// `relayout` lays out and redraws the view alone, as a resize needs.
+function relayout() {
+  const box = sizeCanvas();
+  state.rects = state.view === 'icicle' ? layoutIcicle(box.width, box.height) : layoutMap(box.width, box.height);
+  renderHint();
+  requestDraw();
+}
+
+// Setting a canvas's size reallocates and clears it, so it happens only when
+// its box or the display's pixel ratio changes.
+function sizeCanvas() {
+  const ratio = window.devicePixelRatio || 1;
+  const box = canvas.getBoundingClientRect();
+  const size = state.canvasSize;
+  if (!size || size.width !== box.width || size.height !== box.height || size.ratio !== ratio) {
+    canvas.width = Math.round(box.width * ratio);
+    canvas.height = Math.round(box.height * ratio);
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    state.canvasSize = { width: box.width, height: box.height, ratio };
+  }
+  return state.canvasSize;
+}
+
+// `readTheme` reads the stylesheet's colours, which follow the system's
+// light or dark scheme. Drawing uses this copy: reading a computed style for
+// every box would cost more than drawing it.
+function readTheme() {
+  const style = getComputedStyle(document.documentElement);
+  const color = name => style.getPropertyValue(name).trim();
+  theme = {
+    fg: color('--fg'), line: color('--line'), hatch: color('--hatch'), accent: color('--accent'), shrink: color('--shrink'),
+    mono: color('--mono'), smallFiles: hatchPattern(color('--hatch')), unreadable: hatchPattern(color('--danger-hatch')),
+  };
+}
+
+function hatchPattern(color) {
+  const tile = document.createElement('canvas');
+  tile.width = tile.height = 8;
+  const tileContext = tile.getContext('2d');
+  tileContext.strokeStyle = color;
+  tileContext.lineWidth = 2;
+  tileContext.beginPath(); tileContext.moveTo(-2, 10); tileContext.lineTo(10, -2); tileContext.stroke();
+  return context.createPattern(tile, 'repeat');
+}
+
+function setView(view) {
+  state.view = view;
+  store('view', view);
+  renderControls();
+  render();
+}
+
+function setDetail(detail) {
+  state.detail = clampDetail(detail);
+  store('detail', String(state.detail));
+  renderControls();
+  render();
+}
+
+function clampDetail(detail) { return Math.min(3, Math.max(1, detail)); }
+
+function renderControls() {
+  for (const button of document.querySelectorAll('#view-switch button')) button.classList.toggle('active', button.dataset.view === state.view);
+  for (const button of document.querySelectorAll('#detail-switch button')) button.classList.toggle('active', Number(button.dataset.detail) === state.detail);
+}
+
+// `renderHint` says how much the view shows and how much it merged.
+function renderHint() {
+  let shown = 0, merged = 0;
+  for (const rect of state.rects) {
+    if (rect.isView) continue;
+    if (rect.item.merged) merged += rect.item.count; else shown += 1;
+  }
+  $('view-hint').textContent = merged ? `${shown.toLocaleString()} items shown, ${merged.toLocaleString()} smaller merged` : `${shown.toLocaleString()} items shown`;
+}
+
+// ─── Items ──────────────────────────────────────────────────────────────────
+//
+// An item is one box in the view and one row in the list: a node with its
+// absolute path, or a merged item that stands for several small ones. The
+// server sends a folder's smallest children as one remainder ("more"),
+// which arrives here as a merged item.
+//
+// A folder's small files are one node without a name. Their item's path is
+// a key no real path can be, as names contain neither "/" nor NUL, and
+// `itemPath` gives their folder's path to copy and show instead.
+
+function itemsOf(node, path) {
+  const items = (node.children || []).map(child => child.kind === 'small_files'
+    ? { node: child, path: joinPath(path, '\0'), folder: path, value: child.bytes }
+    : { node: child, path: joinPath(path, child.name), value: child.bytes });
+  if (node.more && node.more.bytes > 0) items.push({ merged: true, count: node.more.count, value: node.more.bytes, path: null });
+  return items;
+}
+
+const itemPath = item => item.folder ?? item.path;
+
+// `viewItems` gives the folder in view's items their colours, by rank, so
+// the map, the icicle and the list agree.
+function viewItems() {
+  const items = itemsOf(state.tree.node, state.tree.path);
+  items.forEach((item, rank) => { item.color = item.merged ? null : PALETTE[rank % PALETTE.length]; });
+  return items;
+}
+
+// `viewItem` is the folder in view as an item.
+function viewItem() {
+  const tree = state.tree;
+  return { node: tree.node, path: tree.path, value: tree.node.bytes };
+}
+
+function mergeItems(items) {
+  let count = 0, value = 0;
+  for (const item of items) {
+    value += item.value;
+    count += item.merged ? item.count : 1;
+  }
+  return { merged: true, count, value, path: null };
+}
+
+const isFolder = node => Boolean(node) && node.kind === 'directory';
+const hasChildren = node => isFolder(node) && Boolean(node.children) && node.children.length > 0;
+const canOpen = item => isFolder(item.node) && item.path !== state.tree.path;
+const smallFilesLabel = node => `${node.files.toLocaleString()} small files`;
+const unreadableLabel = count => `${count.toLocaleString()} unreadable folder${count === 1 ? '' : 's'}`;
+
+// `matchesFilter` tells whether `text`, a name or a path, contains the
+// filter, ignoring case. An empty filter matches everything.
+const matchesFilter = text => text.toLowerCase().includes(state.filter.toLowerCase());
+
+// Merged items have no name; they show only without a filter.
+const itemMatchesFilter = item => item.node ? matchesFilter(item.node.name) : !state.filter;
+
+// `selectedItem` returns the selected item, or the folder in view when
+// nothing in it is selected.
+function selectedItem() {
+  const path = state.selected;
+  if (path !== null && path !== state.tree.path) {
+    const item = state.rects.find(rect => rect.item.path === path)?.item || state.items.find(candidate => candidate.path === path);
+    if (item) return item;
+  }
+  return viewItem();
+}
+
+// ─── Layout ─────────────────────────────────────────────────────────────────
+//
+// The view draws a box only where it can name it. Detail (1 to 3) sets how
+// many levels of nesting the map shows, and the icicle two more rows than
+// that, of the five levels the server sends. Items whose boxes would be too
+// small for a label merge into one "N smaller" box per folder; the list on
+// the right still has all of them.
+
+const LABEL_W = 60, LABEL_H = 22;          // the smallest box that fits "name · size"
+const NEST_SIDE = 110, NEST_AREA = 30000;  // the smallest box that shows its own contents
+const HEADER = 20, INSET = 2;
+const ICICLE_MIN_W = 40;                   // narrower icicle items merge: a name needs about this much
+
+// `layoutMap` places the view's items, and inside every folder big enough
+// and within the detail level, that folder's own contents.
+function layoutMap(width, height) {
+  const rects = [];
+  for (const rect of fitItems(state.items, 0, 0, width, height)) {
+    rect.color = rect.item.color;
+    rect.level = 0;
+    placeInside(rects, rect);
+  }
+  return rects;
+}
+
+function placeInside(rects, rect) {
+  rects.push(rect);
+  rect.openPath = rect.item.path;
+  let node = rect.item.node, path = rect.item.path;
+  if (rect.level + 1 >= state.detail || !hasChildren(node)) return;
+  if (Math.min(rect.w, rect.h) < NEST_SIDE || rect.w * rect.h < NEST_AREA) return;
+
+  // A folder whose only content is one folder shows both in one header, as
+  // "home/calvin", and opens the inner one.
+  let header = node.name;
+  while (node.children.length === 1 && hasChildren(node.children[0]) && !node.more) {
+    node = node.children[0];
+    path = joinPath(path, node.name);
+    header += '/' + node.name;
+  }
+
+  const inner = fitItems(itemsOf(node, path), rect.x + INSET, rect.y + HEADER, rect.w - 2 * INSET, rect.h - HEADER - INSET);
+  if (!inner.length) return;
+  rect.header = header;
+  rect.openPath = path;
+  for (const child of inner) {
+    child.color = rect.color;
+    child.level = rect.level + 1;
+    child.parentRect = rect;
+    placeInside(rects, child);
+  }
+}
+
+// `layoutIcicle` stacks levels as rows, as a flame graph does: the folder in
+// view across the top, and below every item its contents, each as wide as
+// its share of its parent. Every ancestor of a box stays visible above it.
+function layoutIcicle(width, height) {
+  const tree = state.tree, rows = state.detail + 2;
+  const rowHeight = Math.max(40, Math.min(88, Math.floor(height / (rows + 1))));
+  const rects = [{ item: viewItem(), x: 0, y: 0, w: width, h: rowHeight - 2, level: 0, icicle: true, isView: true,
+                   openPath: tree.path, color: null }];
+
+  // `placeRow` lays out one folder's items in the row below it, merging the
+  // ones too narrow to name, and then each folder's own row below that.
+  const placeRow = (items, x, rowWidth, folderBytes, level, parentRect) => {
+    if (level > rows || rowWidth < 1 || folderBytes <= 0) return;
+    const scale = rowWidth / folderBytes;
+    const row = [], narrow = [];
+    for (const item of items) (item.merged || item.value * scale < ICICLE_MIN_W ? narrow : row).push(item);
+    if (narrow.length) row.push(mergeItems(narrow));
+
+    let cursor = x;
+    for (const item of row) {
+      const rect = { item, x: cursor, y: level * rowHeight, w: item.value * scale, h: rowHeight - 2, level, icicle: true,
+                     parentRect, openPath: item.path, color: parentRect ? parentRect.color : item.color };
+      rects.push(rect);
+      if (hasChildren(item.node)) placeRow(itemsOf(item.node, item.path), cursor, rect.w, item.value, level + 1, rect);
+      cursor += rect.w;
+    }
+  };
+  placeRow(state.items, 0, width, tree.node.bytes, 1, null);
+  return rects;
+}
+
+// `fitItems` lays out items in a box, merging the smallest into one item
+// until every other box is big enough for its label.
+function fitItems(items, x, y, w, h) {
+  let current = items;
+  for (let pass = 0; pass < 6; pass++) {
+    const rects = squarify(current, x, y, w, h);
+    const small = rects.filter(rect => !rect.item.merged && (rect.w < LABEL_W || rect.h < LABEL_H));
+    if (!small.length) return rects;
+    const cutoff = Math.max(...small.map(rect => rect.item.value));
+    const kept = current.filter(item => !item.merged && item.value > cutoff);
+    current = [...kept, mergeItems(current.filter(item => item.merged || item.value <= cutoff))];
+  }
+  return squarify(current, x, y, w, h);
+}
+
+// Squarified treemap (Bruls, Huizing, van Wijk 2000): rows of boxes with
+// aspect ratios near 1, in the items' order. A row takes the next item while
+// that doesn't worsen its worst aspect ratio, which depends only on the
+// row's total, smallest and largest area, so the row keeps those as it grows.
+function squarify(items, x, y, w, h) {
+  const out = [];
+  const total = items.reduce((sum, item) => sum + item.value, 0);
+  if (total <= 0 || w < 1 || h < 1) return out;
+  const scale = (w * h) / total;
+  const areas = items.filter(item => item.value > 0).map(item => ({ item, area: item.value * scale }));
+  const worst = (sum, min, max, side) => Math.max((side * side * max) / (sum * sum), (sum * sum) / (side * side * min));
+
+  let start = 0;
+  while (start < areas.length) {
+    const side = Math.min(w, h);
+    let end = start + 1, sum = areas[start].area, min = sum, max = sum;
+    while (end < areas.length) {
+      const area = areas[end].area;
+      if (worst(sum + area, Math.min(min, area), Math.max(max, area), side) > worst(sum, min, max, side)) break;
+      sum += area; min = Math.min(min, area); max = Math.max(max, area); end++;
+    }
+
+    const thickness = sum / side;
+    let offset = 0;
+    for (let index = start; index < end; index++) {
+      const { item, area } = areas[index], length = area / thickness;
+      out.push(w >= h ? { item, x, y: y + offset, w: thickness, h: length } : { item, x: x + offset, y, w: length, h: thickness });
+      offset += length;
+    }
+    if (w >= h) { x += thickness; w -= thickness; } else { y += thickness; h -= thickness; }
+    start = end;
+  }
+  return out;
+}
+
+// ─── Drawing ────────────────────────────────────────────────────────────────
+//
+// One loop draws every frame: `requestDraw` schedules one, and the loop keeps
+// going while something moves: the pulse of a folder being rescanned, and
+// the flash of one just rescanned.
+
+const FLASH_MS = 1400;
+
+function requestDraw() {
+  if (!state.frame) state.frame = requestAnimationFrame(drawFrame);
+}
+
+function drawFrame(now) {
+  state.frame = 0;
+  draw(now);
+
+  const isFlashing = state.rescanned && now < state.rescanned.flashUntil;
+  if (state.rescan || isFlashing) requestDraw();
+}
+
+function draw(now) {
+  const box = state.canvasSize;
+  context.clearRect(0, 0, box.width, box.height);
+
+  context.textBaseline = 'top';
+  for (const rect of state.rects) {
+    // A box's colours and label are worked out once per layout. Measuring
+    // text and mixing colours for every box on every frame would cost the
+    // most while a rescanned folder pulses.
+    const look = rect.look ??= lookOf(rect);
+    context.fillStyle = look.fill;
+    roundRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1, rect.icicle ? 3 : rect.level === 0 ? 4 : 2);
+    context.fill();
+    if (look.wash) {
+      context.fillStyle = look.wash;
+      context.globalAlpha = 0.35;
+      context.fill();
+    }
+    context.fillStyle = look.textColor;
+    for (const line of look.lines) {
+      context.font = line.font;
+      context.globalAlpha = line.alpha;
+      context.fillText(line.text, line.x, line.y);
+    }
+    context.globalAlpha = 1;
+  }
+
+  // A folder being rescanned pulses; one just rescanned flashes once.
+  if (state.rescan) drawMark(state.rescan.path, theme.accent, 0.5 + 0.5 * Math.sin(now / 180));
+  const done = state.rescanned;
+  if (done && now < done.flashUntil) drawMark(done.path, theme.shrink, (done.flashUntil - now) / FLASH_MS);
+
+  outline(state.hovered, 1.5, 'rgba(0,0,0,0.45)');
+  outline(state.selected, 2.5, theme.fg);
+}
+
+// `lookOf` works out how a box is drawn: its fill, the wash of its folder's
+// colour that small files get over their hatching, and its label.
+function lookOf(rect) {
+  const node = rect.item.node, fill = fillFor(rect);
+  const wash = node && node.kind === 'small_files' ? shade(rect.color, 0.8) : null;
+  return { fill, wash, ...labelOf(rect, fill) };
+}
+
+function fillFor(rect) {
+  const node = rect.item.node;
+  if (rect.isView) return theme.line;
+  if (!node) return theme.hatch;
+  if (node.kind === 'small_files') return theme.smallFiles;
+  if (node.kind === 'unreadable') return theme.unreadable;
+
+  // Each level lightens its folder's colour; files are lighter still.
+  const depth = rect.icicle ? rect.level - 1 : rect.level;
+  const lightness = Math.min(0.72, depth * (rect.icicle ? 0.16 : 0.2)) + (node.kind === 'file' ? 0.22 : 0);
+  return lightness > 0 ? shade(rect.color, Math.min(lightness, 0.85)) : rect.color;
+}
+
+// `drawMark` highlights the box of the folder at `path` with a fill and a
+// border of the given strength, from 0 to 1. A folder that isn't drawn,
+// such as the one in view, highlights the whole view.
+function drawMark(path, color, strength) {
+  const box = state.canvasSize;
+  const area = state.rects.find(rect => rect.item.path === path || rect.openPath === path) || { x: 0, y: 0, w: box.width, h: box.height };
+  context.save();
+  context.globalAlpha = 0.18 * strength;
+  context.fillStyle = color;
+  roundRect(area.x, area.y, area.w, area.h, 4);
+  context.fill();
+  context.globalAlpha = 0.5 + 0.5 * strength;
+  context.lineWidth = 3;
+  context.strokeStyle = color;
+  roundRect(area.x + 1.5, area.y + 1.5, area.w - 3, area.h - 3, 4);
+  context.stroke();
+  context.restore();
+}
+
+function outline(path, lineWidth, color) {
+  if (path === null) return;
+  const rect = state.rects.find(candidate => !candidate.isView && candidate.item.path === path);
+  if (!rect) return;
+  context.lineWidth = lineWidth;
+  context.strokeStyle = color;
+  roundRect(rect.x + 1.25, rect.y + 1.25, rect.w - 2.5, rect.h - 2.5, 4);
+  context.stroke();
+}
+
+function roundRect(x, y, w, h, radius) {
+  const width = Math.max(0, w), height = Math.max(0, h);
+  context.beginPath();
+  context.roundRect(x, y, width, height, Math.max(0, Math.min(radius, width / 2, height / 2)));
+}
+
+function nameOf(rect) {
+  const item = rect.item;
+  if (rect.isView) return state.tree.path;
+  if (item.merged) return `${item.count.toLocaleString()} smaller`;
+  if (item.node.kind === 'small_files') return smallFilesLabel(item.node);
+  return rect.header || item.node.name;
+}
+
+// `labelOf` lays out a box's name and size where they fit, nothing more:
+// shares and other numbers are in the list and the tooltip. A map folder
+// showing its contents has a header strip with the name on the left and
+// the size on the right; an icicle box centres its two lines vertically.
+// It returns the text colour and the lines to write, each in its font.
+function labelOf(rect, fill) {
+  const lines = [];
+  const node = rect.item.node;
+  const isPlain = rect.isView || !node || node.kind === 'small_files' || node.kind === 'unreadable';
+  const textColor = isPlain ? theme.fg : textOn(fill);
+  if (rect.w < 36 || rect.h < 15) return { textColor, lines };
+
+  const name = nameOf(rect), size = bytes(rect.item.value);
+  const nameFont = `600 ${rect.level <= 1 ? 12.5 : 11.5}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+  const sizeFont = `${rect.level <= 1 ? 12 : 11}px system-ui, -apple-system, sans-serif`;
+  const addLine = (font, alpha, text, x, y) => lines.push({ font, alpha, text, x, y });
+
+  if (rect.header || rect.isView) {
+    context.font = sizeFont;
+    const sizeWidth = context.measureText(size).width;
+    const showsSize = rect.w > sizeWidth + 70;
+    context.font = nameFont;
+    const top = rect.isView ? rect.y + (rect.h - 14) / 2 : rect.y + 4;
+    addLine(nameFont, 1, fitMiddle(name, rect.w - 14 - (showsSize ? sizeWidth + 10 : 0)), rect.x + 7, top);
+    if (showsSize) addLine(sizeFont, 0.85, size, rect.x + rect.w - 7 - sizeWidth, top + 1);
+    return { textColor, lines };
+  }
+
+  const hasTwoLines = rect.h >= 34 && rect.w >= 56;
+  const top = rect.icicle ? rect.y + (rect.h - (hasTwoLines ? 30 : 14)) / 2 : rect.y + 5;
+  context.font = nameFont;
+  // A merged box too narrow for "N smaller" shows "+N".
+  const shown = rect.item.merged && context.measureText(name).width > rect.w - 12 ? `+${rect.item.count.toLocaleString()}` : fitMiddle(name, rect.w - 12);
+  addLine(nameFont, 1, shown, rect.x + 6, top);
+  if (hasTwoLines) {
+    context.font = sizeFont;
+    addLine(sizeFont, 0.85, fitMiddle(size, rect.w - 12), rect.x + 6, top + 16);
+  }
+  return { textColor, lines };
+}
+
+// `textOn` picks dark or light text for a fill by its luminance.
+function textOn(color) {
+  const [r, g, b] = rgbOf(color);
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return luminance > 0.62 ? 'rgba(20,20,24,0.9)' : 'rgba(255,255,255,0.97)';
+}
+
+// `shade` mixes a colour with white by `amount`, from 0 to 1.
+function shade(color, amount) {
+  const mix = channel => Math.round(channel + (255 - channel) * amount);
+  const [r, g, b] = rgbOf(color);
+  return `rgb(${mix(r)}, ${mix(g)}, ${mix(b)})`;
+}
+
+// `rgbOf` reads "#rrggbb" or "rgb(r, g, b)".
+function rgbOf(color) {
+  if (!color.startsWith('#')) return color.match(/\d+/g).map(Number);
+  const value = parseInt(color.slice(1), 16);
+  return [value >> 16, (value >> 8) & 255, value & 255];
+}
+
+// `fitMiddle` shortens text by cutting its middle, which keeps both the
+// start and the end: "2026-11-06-wp-nix-vm-lab" becomes "2026-1…vm-lab",
+// where cutting the end would leave many boxes reading "2026-…". It
+// measures with the canvas's current font.
+function fitMiddle(text, width) {
+  if (context.measureText(text).width <= width) return text;
+  if (width < 20) return '';
+  const cut = kept => {
+    const head = Math.ceil(kept * 0.45);
+    return text.slice(0, head) + '…' + text.slice(text.length - (kept - head));
+  };
+  let low = 0, high = text.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (context.measureText(cut(mid)).width <= width) low = mid; else high = mid - 1;
+  }
+  return low > 1 ? cut(low) : '';
+}
+
+// ─── Panel: Contents And Largest Files ──────────────────────────────────────
+//
+// The list is rebuilt whenever its contents change. Its rows' events are
+// handled once, on the list, through `state.rows`: each row's entry holds the
+// item or file it shows.
+
+function renderList() {
+  if (!state.tree) return;
+  list.textContent = '';
+  state.rows = [];
+  if (state.tab === 'largest') renderLargest(); else renderContents();
+}
+
+function renderContents() {
+  const items = state.items.filter(itemMatchesFilter);
+  if (!items.length) { showEmpty('Nothing here matches.'); return; }
+
+  const max = Math.max(...items.map(item => item.value), 1);
+  for (const item of items) {
+    const node = item.node;
+    const name = !node ? `${item.count.toLocaleString()} more items` : node.kind === 'small_files' ? smallFilesLabel(node) : node.name;
+    const row = makeRow(item.color || theme.hatch, name, item.value, max);
+    if (isFolder(node)) row.querySelector('.name').classList.add('dir');
+
+    const facts = [[`${percent(item.value, state.status.total)} of scanned`]];
+    if (node) {
+      if (node.files > 1) facts.push([`${node.files.toLocaleString()} files`]);
+      if (state.rescan && state.rescan.path === item.path) facts.push(['rescanning…', 'busy']);
+      else if (node.change) facts.push([change(node.change), changeClass(node.change)]);
+      if (node.kind === 'unreadable') facts.push(['not readable']);
+      else if (node.unreadable) facts.push([unreadableLabel(node.unreadable), 'grow']);
+      if (node.kind === 'mount_point') facts.push(['mounted here, not scanned']);
+    }
+
+    const line = element('span', 'sub');
+    facts.forEach(([text, className], index) => {
+      if (index > 0) line.append(element('span', '', '·'));
+      line.append(element('span', className, text));
+    });
+    row.append(line);
+    addRow(row, { item });
+  }
+  markSelectedRow(false);
+}
+
+// `renderLargest` shows the largest files below the folder in view. After a
+// scan changed the tree, it keeps showing the last list while it fetches
+// the new one.
+function renderLargest() {
+  const tree = state.tree, largest = state.largest;
+  const isListCurrent = largest && largest.path === tree.path && isCurrentVersion(largest.version);
+  if (!isListCurrent) loadLargest();
+  if (!largest || largest.path !== tree.path) { showEmpty('Finding the largest files…'); return; }
+
+  const files = largest.files.filter(file => matchesFilter(file.path));
+  if (!files.length) { showEmpty(`No files of ${bytes(state.status.file_node_bytes_min)} or more here.`); return; }
+
+  // Each file's folder is shown relative to the folder in view.
+  const base = joinPath(tree.path, '');
+  for (const file of files) {
+    const folder = dirName(file.path);
+    const relative = folder === tree.path ? '' : folder.startsWith(base) ? folder.slice(base.length) : folder;
+    const row = makeRow(theme.accent, baseName(file.path), file.bytes, files[0].bytes);
+    const folderLine = element('span', 'folder');
+    folderLine.dataset.text = relative ? relative + '/' : 'in this folder';
+    row.insertBefore(folderLine, row.querySelector('.meter'));
+    addRow(row, { file, folder });
+  }
+  fitFolderLines();
+}
+
+// Folder lines are cut in the middle to the width of their rows, which all
+// share one width, known only once they are in the page.
+function fitFolderLines() {
+  const lines = list.querySelectorAll('.folder');
+  if (!lines.length) return;
+  // Drawing sets its own font for every label, so the map doesn't mind this.
+  context.font = `11.5px ${theme.mono}`;
+  const width = lines[0].clientWidth;
+  for (const line of lines) line.textContent = fitMiddle(line.dataset.text, width);
+}
+
+// Only a list that arrived redraws the panel: redrawing it after a failure
+// would ask again at once, and keep asking while the server is away. The
+// next redraw for another reason asks again.
+async function loadLargest() {
+  const path = state.tree.path, version = state.status.version, key = `${version}:${path}`;
+  if (state.largestLoading === key) return;
+  state.largestLoading = key;
+  let isLoaded = false;
+  try {
+    const response = await fetch(apiUrl('largest', { path }));
+    if (response.ok) {
+      state.largest = { path, version, files: (await response.json()).files };
+      isLoaded = true;
+    }
+  } catch {}
+  if (state.largestLoading === key) state.largestLoading = null;
+  if (isLoaded && state.tab === 'largest' && path === state.tree.path) renderList();
+}
+
+// `makeRow` builds a list row: a swatch, the name, the size and its share of
+// the folder in view, and a meter scaled to the largest row.
+function makeRow(color, name, value, maxValue) {
+  const row = element('div', 'row');
+  row.innerHTML = '<span class="swatch"></span><span class="name"></span><span class="size"></span><span class="pct"></span><span class="meter"><span></span></span>';
+  row.querySelector('.swatch').style.background = color;
+  row.querySelector('.name').textContent = name;
+  row.querySelector('.size').textContent = bytes(value);
+  row.querySelector('.pct').textContent = percent(value, state.tree.node.bytes);
+  const meter = row.querySelector('.meter span');
+  meter.style.width = (100 * value / maxValue) + '%';
+  meter.style.background = color;
+  return row;
+}
+
+function addRow(row, entry) {
+  row.dataset.index = state.rows.length;
+  state.rows.push({ row, ...entry });
+  list.appendChild(row);
+}
+
+function showEmpty(text) { list.append(element('div', 'empty', text)); }
+
+function rowAt(event) {
+  const row = event.target.closest('.row');
+  return row ? state.rows[Number(row.dataset.index)] : null;
+}
+
+function markSelectedRow(scroll) {
+  for (const entry of state.rows) {
+    const isSelected = Boolean(entry.item) && entry.item.path !== null && entry.item.path === state.selected;
+    entry.row.classList.toggle('selected', isSelected);
+    if (isSelected && scroll) entry.row.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function rowTip(entry) {
+  if (entry.file) return { title: entry.file.path, rows: sizeRows(entry.file.bytes), note: 'Click copies the path, double-click opens its folder' };
+  if (entry.item.node) return nodeTip(entry.item);
+  return null;
+}
+
+list.addEventListener('click', event => {
+  const entry = rowAt(event);
+  if (entry && entry.file) copy(entry.file.path);
+  else if (entry && entry.item.node) select(entry.item.path, true);
+});
+// `rowFolder` is the folder a double-click on a row opens: the row's own,
+// or a largest file's folder.
+function rowFolder(entry) {
+  if (entry.file) return entry.folder;
+  return isFolder(entry.item?.node) ? entry.item.path : null;
+}
+
+list.addEventListener('dblclick', event => {
+  const entry = rowAt(event);
+  const folder = entry && rowFolder(entry);
+  if (folder) navigate(folder);
+});
+list.addEventListener('contextmenu', event => {
+  const entry = rowAt(event);
+  if (!entry || !entry.item || !entry.item.node) return;
+  event.preventDefault();
+  select(entry.item.path, false);
+  openMenu(event.clientX, event.clientY);
+});
+list.addEventListener('mousemove', event => {
+  const entry = rowAt(event);
+  setHovered(entry && entry.item && entry.item.node ? entry.item.path : null);
+  prefetchSoon(entry ? rowFolder(entry) : null);
+  if (entry) showTip(event, () => rowTip(entry), { key: entry.row, anchor: entry.row.getBoundingClientRect(), beside: true, delay: TIP_DELAY });
+  else hideTip();
+});
+list.addEventListener('mouseleave', clearHover);
+
+function setHovered(path) {
+  if (path === state.hovered) return;
+  state.hovered = path;
+  requestDraw();
+}
+
+function clearHover() {
+  hideTip();
+  setHovered(null);
+  prefetchSoon(null);
+}
+
+// ─── Header And Details ─────────────────────────────────────────────────────
+
+function renderHeader() {
+  const tree = state.tree, status = state.status;
+  if (tree) renderCrumbs(tree);
+
+  const scan = status.scan, pending = state.rescan, done = state.rescanned, pill = $('scan'), text = $('scan-text');
+  pill.className = 'pill';
+  if (pending) {
+    pill.classList.add('live');
+    text.textContent = scan && scan.path === pending.path
+      ? `Rescanning ${baseName(pending.path)} · ${scan.entries.toLocaleString()} entries · ${seconds(scan.elapsed_ms)}`
+      : `Rescan of ${baseName(pending.path)} queued…`;
+  } else if (done && performance.now() < done.shownUntil) {
+    pill.classList.add('done');
+    text.textContent = rescanSummary(done);
+  } else if (status.snapshot && status.snapshot.showing) {
+    pill.classList.add('snapshot');
+    text.textContent = `Snapshot from ${ago(status.snapshot.taken)} · rescanning, ${(scan ? scan.entries : 0).toLocaleString()} entries`;
+  } else if (scan) {
+    // Entries per millisecond are thousands per second.
+    const thousandsPerSecond = Math.round(scan.entries / Math.max(1, scan.elapsed_ms));
+    pill.classList.add('live');
+    text.textContent = `Scanning · ${scan.entries.toLocaleString()} entries · ${thousandsPerSecond.toLocaleString()}k/s · ${status.threads} threads`;
+  } else {
+    const full = status.full || status.last;
+    text.textContent = full ? `${full.entries.toLocaleString()} entries in ${seconds(full.elapsed_ms)} · ${status.threads} threads` : '';
+  }
+
+  if (tree) renderSummary(tree, status);
+}
+
+function renderCrumbs(tree) {
+  const crumbs = $('crumbs');
+  crumbs.textContent = '';
+  const parts = [...tree.ancestors, { name: tree.node.name, path: tree.path }];
+  parts.forEach((part, index) => {
+    if (index > 0 && !parts[index - 1].name.endsWith('/')) crumbs.append(element('span', 'slash', '/'));
+    const button = element('button', index === parts.length - 1 ? 'here' : '', part.name);
+    button.addEventListener('click', () => goUpTo(part.path));
+    crumbs.append(button);
+  });
+}
+
+function renderSummary(tree, status) {
+  const node = tree.node, parent = tree.ancestors[tree.ancestors.length - 1];
+  $('s-size').textContent = bytes(node.bytes);
+  $('s-parent').textContent = parent ? percent(node.bytes, parent.bytes) : '–';
+  $('s-total').textContent = percent(node.bytes, status.total);
+  $('s-files').textContent = node.files.toLocaleString();
+  $('s-unreadable-wrap').style.display = node.unreadable ? '' : 'none';
+  $('s-unreadable').innerHTML = node.unreadable ? `${node.unreadable.toLocaleString()}<small>folders</small>` : '';
+  $('s-change-wrap').style.display = node.change === undefined ? 'none' : '';
+  if (node.change !== undefined) {
+    $('s-change').innerHTML = `<span class="${changeClass(node.change)}">${change(node.change)}</span><small>${ago(status.snapshot.taken)}</small>`;
+  }
+
+  if (status.disk) {
+    const disk = status.disk, used = disk.total - disk.free;
+    $('s-disk').innerHTML = `${percent(node.bytes, disk.total)}<small>of ${bytes(disk.total)}</small>`;
+    $('d-here').style.width = (100 * node.bytes / disk.total) + '%';
+    $('d-used').style.width = (100 * Math.max(0, used - node.bytes) / disk.total) + '%';
+    $('d-left').innerHTML = `<b>${bytes(used)}</b> used (${percent(used, disk.total)})`;
+    $('d-right').innerHTML = `<b>${bytes(disk.available)}</b> free`;
+  }
+}
+
+function renderDetails() {
+  const item = selectedItem(), node = item.node;
+  // The path is right-aligned to keep its end in view (`direction: rtl`); a
+  // left-to-right mark keeps its leading slash at the start.
+  $('sel-path').textContent = '\u200e' + itemPath(item);
+  const parts = [bytes(node.bytes), `${percent(node.bytes, state.tree.node.bytes)} here`, `${percent(node.bytes, state.status.total)} of scanned`];
+  if (node.kind === 'small_files') parts.unshift(smallFilesLabel(node));
+  else if (node.files > 1) parts.push(`${node.files.toLocaleString()} files`);
+  if (node.change !== undefined) parts.push(change(node.change));
+  if (node.unreadable && node.kind !== 'unreadable') parts.push(unreadableLabel(node.unreadable));
+  $('sel-meta').textContent = parts.join(' · ');
+  $('sel-open').disabled = !canOpen(item);
+  $('sel-rescan').disabled = !isFolder(node) || Boolean(state.rescan);
+  $('sel-rescan').firstChild.textContent = state.rescan ? 'Rescanning… ' : 'Rescan ';
+}
+
+// ─── Selection And Actions ──────────────────────────────────────────────────
+
+function select(path, scroll) {
+  state.selected = path;
+  requestDraw();
+  markSelectedRow(scroll);
+  renderDetails();
+
+  // A selected folder is fetched ahead, as one the pointer rests on is.
+  const item = selectedItem();
+  prefetchSoon(canOpen(item) ? item.path : null);
+
+  // Holding a key moves the selection many times a second, faster than
+  // browsers let a page rewrite its history entry, so the entry is updated
+  // once the selection settles.
+  clearTimeout(state.historyTimer);
+  state.historyTimer = setTimeout(saveSelection, 300);
+}
+
+function saveSelection() {
+  clearTimeout(state.historyTimer);
+  history.replaceState({ path: state.path, selected: state.selected }, '', location.hash);
+}
+
+function moveSelection(step) {
+  const items = state.items.filter(item => item.node && itemMatchesFilter(item));
+  if (!items.length) return;
+  const index = items.findIndex(item => item.path === state.selected);
+  const next = index === -1 ? (step > 0 ? 0 : items.length - 1) : Math.max(0, Math.min(items.length - 1, index + step));
+  select(items[next].path, true);
+}
+
+// `copyPath` copies an item's path, or with `isQuoted`, the path quoted for
+// a shell.
+function copyPath(item, isQuoted = false) {
+  const path = itemPath(item);
+  if (isQuoted) copy(shellQuote(path), 'quoted'); else copy(path);
+}
+
+async function copy(text, how) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Without the clipboard API (an insecure origin, an old browser), a
+    // selected text area and the copy command do the same.
+    const area = document.createElement('textarea');
+    area.value = text; document.body.appendChild(area); area.select(); document.execCommand('copy'); area.remove();
+  }
+  toast(`Copied${how ? ' ' + how : ''}: ${text}`);
+}
+
+function toast(text) {
+  const toastElement = $('toast');
+  toastElement.textContent = text;
+  toastElement.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => toastElement.classList.remove('show'), 1800);
+}
+
+function openMenu(x, y) {
+  const item = selectedItem(), node = item.node, path = itemPath(item), menu = $('menu');
+  const entries = [
+    ['Copy path', 'C', () => copyPath(item)],
+    ['Copy shell-quoted', 'Shift C', () => copyPath(item, true)],
+  ];
+  if (node.kind !== 'small_files') entries.push(['Copy name', '', () => copy(node.name)]);
+  entries.push(['Copy size', '', () => copy(`${bytes(node.bytes)}\t${path}`)]);
+  if (isFolder(node)) entries.push(null, ['Open', 'Enter', () => navigate(item.path)], ['Rescan', 'R', () => rescan(item.path)]);
+
+  menu.textContent = '';
+  for (const entry of entries) {
+    if (!entry) { menu.append(element('hr')); continue; }
+    const [name, key, action] = entry;
+    const button = element('button');
+    button.append(element('span', '', name));
+    if (key) button.append(element('span', 'key', key));
+    button.addEventListener('click', () => { closeMenu(); action(); });
+    menu.append(button);
+  }
+  menu.style.display = 'block';
+  placeWithin(menu, x, y);
+}
+
+function closeMenu() { $('menu').style.display = 'none'; }
+
+// ─── Rescans ────────────────────────────────────────────────────────────────
+//
+// The server numbers rescan requests. A rescan of a small folder can finish
+// between two polls, so the page polls fast while its request is pending,
+// and knows it was handled when the status says the coordinator has taken
+// requests up to its number; the last finished report then answers it, if
+// that report names its request. While it waits, the folder's box pulses.
+
+async function rescan(path) {
+  if (state.rescan) return;
+  state.rescan = { path, request: null };
+  renderHeader(); renderDetails(); renderList(); requestDraw();
+  try {
+    const response = await fetch(apiUrl('rescan', { path }), { method: 'POST' });
+    if (!response.ok) throw new Error(await response.text());
+    // The server rescans the nearest existing folder when this one is gone.
+    const queued = await response.json();
+    if (state.rescan) Object.assign(state.rescan, queued);
+  } catch {
+    state.rescan = null;
+    toast("Couldn't start the rescan");
+    render();
+    renderHeader();
+    return;
+  }
+  schedule(150);
+}
+
+// `checkRescan` ends the pending rescan once the status says it was taken,
+// and returns whether it did. A server started again since takes it at once:
+// its numbers start above every earlier run's.
+function checkRescan(status) {
+  const pending = state.rescan;
+  if (!pending || pending.request === null || status.rescans_taken < pending.request) return false;
+  state.rescan = null;
+
+  const last = status.last;
+  if (last && last.request === pending.request) {
+    const now = performance.now();
+    state.rescanned = { ...last, shownUntil: now + 10000, flashUntil: now + FLASH_MS };
+    toast(rescanSummary(last));
+  } else {
+    toast(`The rescan of ${baseName(pending.path)} didn't run`);
+  }
+  return true;
+}
+
+const rescanSummary = report => `Rescanned ${baseName(report.path)} in ${seconds(report.elapsed_ms)} · ${bytes(report.after)}, ${change(report.after - report.before)}`;
+
+// ─── Navigation ─────────────────────────────────────────────────────────────
+//
+// Every folder you open is a browser history entry, so Back and Forward
+// (the buttons, Alt+arrows, a mouse's side buttons) move between folders.
+// An entry also remembers the selected item.
+
+// `goUpTo` opens a folder above, selecting the one you came from.
+function goUpTo(path) {
+  navigate(path, { selected: state.tree.path });
+}
+
+function goUp() {
+  const ancestors = state.tree.ancestors;
+  if (ancestors.length) goUpTo(ancestors[ancestors.length - 1].path);
+}
+
+function navigate(path, { push = true, selected = null } = {}) {
+  if (!path) return;
+  // The entry being left keeps its latest selection; see `select`.
+  if (push) saveSelection();
+
+  state.selected = selected;
+  state.path = path;
+  clearFilter();
+
+  // What the pointer rested on was a box of the folder being left.
+  prefetchSoon(null);
+
+  const entry = { path, selected };
+  if (push && path !== history.state?.path) history.pushState(entry, '', hashFor(path));
+  else history.replaceState(entry, '', hashFor(path));
+
+  // A folder the page already has is drawn at once. `load` then checks its
+  // version, or for a preview, fetches the folder's whole answer.
+  const kept = keptTree(path);
+  if (kept) showTree(kept);
+  load();
+}
+
+window.addEventListener('popstate', event => {
+  navigate(event.state?.path ?? pathFromHash(), { push: false, selected: event.state?.selected ?? null });
+});
+
+function updateHistoryButtons() {
+  const api = window.navigation;
+  $('back').disabled = api ? !api.canGoBack : false;
+  $('forward').disabled = api ? !api.canGoForward : false;
+}
+
+const hashFor = path => '#' + encodeURI(path);
+const pathFromHash = () => location.hash.startsWith('#/') ? decodeURI(location.hash.slice(1)) : null;
+
+// ─── Tooltip ────────────────────────────────────────────────────────────────
+//
+// One tooltip serves the map, both lists and the buttons, unlike the
+// browser's own, which waits about a second and looks different. Lists and
+// buttons show it after TIP_DELAY, so it doesn't flicker past; the map shows
+// it at once. Once it is open, moving to the next item updates it without a
+// new wait.
+
+const TIP_DELAY = 250;
+const tipState = { timer: null, isOpen: false, closing: null, key: null };
+
+// `showTip` shows a tooltip beside an anchor rectangle (`beside`), below or
+// above it, or next to the pointer without one. Only when `key`, the thing
+// under the pointer, changes does it ask `describe` for the content, and it
+// hides the tooltip when that returns null; otherwise it only moves it.
+function showTip(event, describe, { key, anchor = null, beside = false, delay = 0 }) {
+  const tip = $('tip');
+  if (key !== tipState.key) {
+    const content = describe();
+    if (!content) { hideTip(); return; }
+    fillTip(tip, content);
+    tipState.key = key;
+  }
+  const place = () => {
+    tip.style.display = 'block';
+    const width = tip.offsetWidth, height = tip.offsetHeight;
+    if (!anchor) placeWithin(tip, event.clientX + 16, event.clientY + 16);
+    else if (beside) placeWithin(tip, anchor.left - width - 8, anchor.top);
+    else placeWithin(tip, anchor.left, anchor.bottom + 6 + height <= innerHeight - 8 ? anchor.bottom + 6 : anchor.top - height - 6);
+    tipState.isOpen = true;
+  };
+  clearTimeout(tipState.timer);
+  clearTimeout(tipState.closing);
+  if (tipState.isOpen || delay === 0) place(); else tipState.timer = setTimeout(place, delay);
+}
+
+function fillTip(tip, content) {
+  tip.className = content.short ? 'tip short' : 'tip';
+  tip.textContent = '';
+  // A zero-width space after each slash lets a long path wrap between folders.
+  tip.append(element('div', 'path', content.title.replaceAll('/', '/\u200b')));
+  if (content.rows && content.rows.length) {
+    const meta = element('div', 'meta');
+    for (const [name, value] of content.rows) meta.append(element('span', '', name), element('b', '', value));
+    tip.append(meta);
+  }
+  if (content.note) tip.append(element('div', 'note', content.note));
+}
+
+function hideTip() {
+  clearTimeout(tipState.timer);
+  $('tip').style.display = 'none';
+  tipState.key = null;
+  clearTimeout(tipState.closing);
+  tipState.closing = setTimeout(() => (tipState.isOpen = false), 300);
+}
+
+// `placeWithin` puts a floating element at x, y, moved as needed to stay
+// inside the window. Its size is read before either write, so the browser
+// lays it out once.
+function placeWithin(floating, x, y) {
+  const width = floating.offsetWidth, height = floating.offsetHeight;
+  floating.style.left = Math.max(8, Math.min(x, innerWidth - width - 10)) + 'px';
+  floating.style.top = Math.max(8, Math.min(y, innerHeight - height - 10)) + 'px';
+}
+
+function sizeRows(value) {
+  return [['Size', bytes(value)], ['Here', percent(value, state.tree.node.bytes)], ['Of scanned', percent(value, state.status.total)]];
+}
+
+function kindName(kind) {
+  const smallFilesKind = `Files under ${bytes(state.status.file_node_bytes_min)}, summed`;
+  return { directory: 'Folder', file: 'File', small_files: smallFilesKind, unreadable: 'Folder, not readable', mount_point: 'Mount point, not scanned' }[kind];
+}
+
+// `nodeTip` describes a folder or file for the tooltip.
+function nodeTip(item) {
+  const node = item.node, rows = sizeRows(node.bytes);
+  if (node.files > 1) rows.push(['Files', node.files.toLocaleString()]);
+  rows.push(['Kind', kindName(node.kind)]);
+  if (node.change !== undefined) rows.push(['Since snapshot', change(node.change)]);
+  if (node.unreadable && node.kind !== 'unreadable') rows.push(["Can't read", unreadableLabel(node.unreadable)]);
+  const title = node.kind === 'small_files' ? `${joinPath(item.folder, '')} · ${smallFilesLabel(node)}` : item.path;
+  return { title, rows };
+}
+
+function rectTip(rect) {
+  const item = rect.item;
+  if (!item.merged) return nodeTip(item);
+  return { title: `${item.count.toLocaleString()} smaller items, merged`, rows: sizeRows(item.value), note: 'The list on the right has each one' };
+}
+
+// Buttons and other elements with a `data-tip`.
+document.addEventListener('mouseover', event => {
+  const target = event.target.closest && event.target.closest('[data-tip]');
+  if (target) showTip(event, () => ({ title: target.dataset.tip, short: true }), { key: target, anchor: target.getBoundingClientRect(), delay: TIP_DELAY });
+});
+document.addEventListener('mouseout', event => {
+  const target = event.target.closest && event.target.closest('[data-tip]');
+  if (target && !target.contains(event.relatedTarget)) hideTip();
+});
+
+// ─── Input ──────────────────────────────────────────────────────────────────
+
+function hit(event) {
+  const box = canvas.getBoundingClientRect();
+  const x = event.clientX - box.left, y = event.clientY - box.top;
+  for (let index = state.rects.length - 1; index >= 0; index--) {
+    const rect = state.rects[index];
+    if (x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h) return rect;
+  }
+  return null;
+}
+
+// `folderOpenedBy` is the folder a double-click on `rect` opens: its own,
+// or for a file, the folder it is in.
+function folderOpenedBy(rect) {
+  while (rect && !isFolder(rect.item.node)) rect = rect.parentRect;
+  return rect ? rect.openPath : null;
+}
+
+canvas.addEventListener('mousemove', event => {
+  const rect = hit(event);
+  setHovered(rect ? rect.item.path : null);
+  prefetchSoon(rect && !rect.isView ? folderOpenedBy(rect) : null);
+  if (rect) showTip(event, () => rectTip(rect), { key: rect }); else hideTip();
+});
+canvas.addEventListener('mouseleave', clearHover);
+canvas.addEventListener('click', event => {
+  const rect = hit(event);
+  if (rect && rect.item.node) select(rect.item.path, true);
+});
+canvas.addEventListener('dblclick', event => {
+  const rect = hit(event);
+  if (rect && rect.isView) { goUp(); return; }
+  const folder = folderOpenedBy(rect);
+  if (folder) navigate(folder);
+});
+canvas.addEventListener('contextmenu', event => {
+  event.preventDefault();
+  const rect = hit(event);
+  if (rect && rect.item.node) { select(rect.item.path, true); openMenu(event.clientX, event.clientY); }
+});
+
+window.addEventListener('click', event => { if (!$('menu').contains(event.target)) closeMenu(); });
+window.addEventListener('resize', () => {
+  if (!state.tree) return;
+  relayout();
+  if (state.tab === 'largest') fitFolderLines();
+});
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { readTheme(); render(); });
+
+$('back').addEventListener('click', () => history.back());
+$('forward').addEventListener('click', () => history.forward());
+$('copy-here').addEventListener('click', () => { if (state.tree) copy(state.tree.path); });
+$('help-button').addEventListener('click', () => showHelp(true));
+$('help').addEventListener('click', () => showHelp(false));
+$('sel-copy').addEventListener('click', () => copyPath(selectedItem()));
+$('sel-quoted').addEventListener('click', () => copyPath(selectedItem(), true));
+$('sel-open').addEventListener('click', () => navigate(selectedItem().path));
+$('sel-rescan').addEventListener('click', () => rescan(selectedItem().path));
+$('tab-contents').addEventListener('click', () => setTab('contents'));
+$('tab-largest').addEventListener('click', () => setTab('largest'));
+$('filter').addEventListener('input', event => { state.filter = event.target.value; renderList(); });
+for (const button of document.querySelectorAll('#view-switch button')) button.addEventListener('click', () => setView(button.dataset.view));
+for (const button of document.querySelectorAll('#detail-switch button')) button.addEventListener('click', () => setDetail(Number(button.dataset.detail)));
+
+function setTab(tab) {
+  state.tab = tab;
+  $('tab-contents').classList.toggle('active', tab === 'contents');
+  $('tab-largest').classList.toggle('active', tab === 'largest');
+  renderList();
+}
+
+function clearFilter() {
+  state.filter = '';
+  $('filter').value = '';
+}
+
+function showHelp(isShown) { $('help').style.display = isShown ? 'flex' : 'none'; }
+
+window.addEventListener('keydown', event => {
+  const isTyping = event.target === $('filter');
+  if (event.key === 'Escape') {
+    closeMenu();
+    showHelp(false);
+    if (state.filter || isTyping) { clearFilter(); $('filter').blur(); renderList(); }
+    // A selection restored from the history waits for the first answer.
+    else if (state.selected !== null && state.tree) select(null, false);
+    return;
+  }
+  if (isTyping) {
+    if (event.key === 'ArrowDown' || event.key === 'Enter') { event.preventDefault(); $('filter').blur(); moveSelection(1); }
+    return;
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey || !state.tree) return;
+
+  const item = selectedItem();
+  switch (event.key) {
+    case 'ArrowDown': case 'j': event.preventDefault(); moveSelection(1); break;
+    case 'ArrowUp': case 'k': event.preventDefault(); moveSelection(-1); break;
+    // Opening keeps a focused button, such as Rescan after a click, from
+    // also acting on Enter.
+    case 'Enter': case 'ArrowRight': case 'l': if (canOpen(item)) { event.preventDefault(); navigate(item.path); } break;
+    case 'Backspace': case 'ArrowLeft': case 'h': event.preventDefault(); goUp(); break;
+    case 'c': copyPath(item); break;
+    case 'C': copyPath(item, true); break;
+    case 'r': if (isFolder(item.node)) rescan(item.path); break;
+    case '/': event.preventDefault(); $('filter').focus(); break;
+    case 'f': setTab(state.tab === 'largest' ? 'contents' : 'largest'); break;
+    case 'g': goUpTo(state.tree.ancestors.length ? state.tree.ancestors[0].path : state.tree.path); break;
+    case 'v': setView(state.view === 'map' ? 'icicle' : 'map'); break;
+    case '+': case '=': setDetail(state.detail + 1); break;
+    case '-': setDetail(state.detail - 1); break;
+    case '?': showHelp(true); break;
+  }
+});
+
+// ─── Formatting And Elements ────────────────────────────────────────────────
+
+function bytes(value) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let size = Math.abs(value), unit = 0;
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+  const digits = unit === 0 ? 0 : size < 10 ? 2 : size < 100 ? 1 : 0;
+  return (value < 0 ? '−' : '') + size.toFixed(digits) + ' ' + units[unit];
+}
+
+function percent(part, whole) {
+  if (!whole) return '–';
+  const value = 100 * part / whole;
+  if (value === 0) return '0%';
+  if (value < 0.1) return '<0.1%';
+  return (value < 10 ? value.toFixed(1) : value.toFixed(0)) + '%';
+}
+
+function change(value) {
+  if (value === 0) return 'unchanged';
+  return (value > 0 ? '+' : '') + bytes(value);
+}
+
+function changeClass(value) { return value > 0 ? 'grow' : value < 0 ? 'shrink' : ''; }
+
+function ago(unixSeconds) {
+  const elapsed = Math.max(0, Date.now() / 1000 - unixSeconds);
+  if (elapsed < 90) return `${Math.round(elapsed)} s ago`;
+  if (elapsed < 5400) return `${Math.round(elapsed / 60)} min ago`;
+  if (elapsed < 172800) return `${Math.round(elapsed / 3600)} h ago`;
+  return `${Math.round(elapsed / 86400)} days ago`;
+}
+
+function seconds(ms) { return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`; }
+function baseName(path) { return path === '/' ? '/' : path.slice(path.lastIndexOf('/') + 1); }
+function dirName(path) { return path.slice(0, path.lastIndexOf('/')) || '/'; }
+function joinPath(folder, name) { return folder.endsWith('/') ? folder + name : folder + '/' + name; }
+// `apiUrl` names a request, leaving out parameters that are null. Values
+// are percent-encoded, not form-encoded: the server doesn't read "+" as a
+// space.
+function apiUrl(route, parameters) {
+  const query = Object.entries(parameters)
+    .filter(([, value]) => value !== null)
+    .map(([name, value]) => `${name}=${encodeURIComponent(value)}`)
+    .join('&');
+  return query ? `/api/${route}?${query}` : `/api/${route}`;
+}
+function shellQuote(path) { return "'" + path.replace(/'/g, `'\\''`) + "'"; }
+
+function element(tag, className = '', text = '') {
+  const created = document.createElement(tag);
+  if (className) created.className = className;
+  if (text) created.textContent = text;
+  return created;
+}
+
+// ─── Start ──────────────────────────────────────────────────────────────────
+
+readTheme();
+renderControls();
+state.path = pathFromHash();
+state.selected = history.state?.selected ?? null;
+history.replaceState({ path: state.path, selected: state.selected }, '', location.hash || '#');
+load();
+</script>
+</body>
+</html>
