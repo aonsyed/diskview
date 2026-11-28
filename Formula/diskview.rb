@@ -4,6 +4,8 @@
 class Diskview < Formula
   desc "Treemap UI for du, about 10x faster"
   homepage "https://github.com/calvinalkan/diskview"
+  url "https://github.com/calvinalkan/diskview/archive/refs/tags/v0.1.0.tar.gz"
+  sha256 "d43f9b2fee753044068e54792f69cb01dd79de3c419287fa261bc0adc3a844a7"
   license "MIT"
   head "https://github.com/calvinalkan/diskview.git", branch: "master"
 
