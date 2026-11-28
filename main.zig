@@ -9,14 +9,16 @@
 //!
 //! ## Scanning
 //!
-//! Worker threads (default: one per CPU) list folders with `getdents64` and
-//! `statx` every entry. A worker lists the subfolders it finds itself, depth
-//! first, and hands some to a shared queue when other workers run out of
-//! work. Sizes are allocated blocks, as `du` counts them, and each file
-//! counts once. Within one mount, folders form a tree and only hard links
-//! give a file several paths. So the scan stays on the root's mount (see
-//! `Tree.isOnRootMount`), and a file with several hard links is split evenly
-//! across its names (see `Worker.nameBytes`).
+//! Worker threads (default: one per CPU, at most 6 on macOS) list folders:
+//! on Linux with `getdents64` and a `statx` for every entry, on macOS with
+//! `getattrlistbulk`, which returns a batch of entries with what diskview
+//! reads about them; see platform/. A worker lists the subfolders it finds
+//! itself, depth first, and hands some to a shared queue when other workers
+//! run out of work. Sizes are allocated blocks, as `du` counts them, and
+//! each file counts once. Within one mount, folders form a tree and only
+//! hard links give a file several paths. So the scan stays on the root's
+//! mount (see `Tree.isOnRootMount`), and a file with several hard links is
+//! split evenly across its names (see `Worker.nameBytes`).
 //!
 //! ## Replacing folders
 //!
@@ -54,9 +56,16 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
 const Atomic = std.atomic.Value;
 const assert = std.debug.assert;
+
+/// `platform` makes the system calls, and the rest of diskview doesn't
+/// know which system it runs on. Each platform file declares the same names.
+const platform = switch (builtin.os.tag) {
+    .linux => @import("platform/linux.zig"),
+    .macos => @import("platform/macos.zig"),
+    else => @compileError("diskview runs on Linux and macOS"),
+};
 
 /// A stripped build, such as `zig build release`, has no names for a stack
 /// trace, so it also leaves out the fault handler, which would bring the
@@ -79,18 +88,19 @@ pub const panic = std.debug.FullPanic(if (builtin.strip_debug_info)
 else
     std.debug.defaultPanic);
 
-/// Zig 0.16's startup places each thread's control block right after the
-/// thread-local data, aligned only as that data is (`computeAreaDesc` in
-/// std/os/linux/tls.zig), and then checks that the block is 8-byte aligned.
-/// In a stripped build, the SMP allocator's 4-byte thread index is the only
-/// thread-local, so startup panicked before `main`. This 8-byte one keeps
-/// the block aligned; `main` refers to it so the linker keeps it.
+/// On Linux, Zig 0.16's startup places each thread's control block right
+/// after the thread-local data, aligned only as that data is
+/// (`computeAreaDesc` in std/os/linux/tls.zig), and then checks that the
+/// block is 8-byte aligned. In a stripped build, the SMP allocator's 4-byte
+/// thread index is the only thread-local, so startup panicked before `main`.
+/// This 8-byte one keeps the block aligned; `main` refers to it so the
+/// linker keeps it.
 threadlocal var tls_alignment: u64 = 0;
 
 /// `main` takes `Init.Minimal` rather than `Init`: the full one sets up
 /// `std.Io.Threaded`, whose every operation the linker keeps, whether or not
 /// diskview calls it, which would be about 300 KB of the release build.
-/// diskview makes the few system calls it needs itself; see Linux.
+/// diskview makes the few system calls it needs itself; see platform/.
 pub fn main(init: std.process.Init.Minimal) !void {
     std.mem.doNotOptimizeAway(&tls_alignment);
 
@@ -102,12 +112,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     };
 
+    platform.init();
+
     // ── Check The Root And The Port ──
 
     // The root's real path starts every path the page sees and names the
     // snapshot, so `.`, a trailing slash or a symbolic link means the folder
     // itself, wherever diskview is started.
-    const root_path = realPath(arena, options.root) catch |err| switch (err) {
+    const root_path = platform.realPath(arena, options.root) catch |err| switch (err) {
         error.FileNotFound => exitWithError("can't scan {s}: it doesn't exist", .{options.root}),
         else => exitWithError("can't scan {s}: {t}", .{ options.root, err }),
     };
@@ -118,7 +130,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // The port is taken before the scan starts, so a port in use stops
     // diskview before it scans for seconds.
-    const socket = listenLocal(options.port) catch |err| switch (err) {
+    const socket = platform.listenLocal(options.port) catch |err| switch (err) {
         error.AddressInUse => exitWithError("port {d} is in use; pass --port to choose another", .{
             options.port,
         }),
@@ -220,7 +232,7 @@ fn panicWithoutTrace(message: []const u8, first_trace_address: ?usize) noreturn 
 // as `--port 8094` or `--port=8094`. A wrong command line says what is wrong
 // on standard error and exits with status 2.
 
-const help_text =
+const help_text = std.fmt.comptimePrint(
     \\diskview - a treemap UI for du, about 10x faster
     \\
     \\Scans a filesystem on all cores and shows what is using the space in your
@@ -229,15 +241,14 @@ const help_text =
     \\
     \\Usage: diskview [flags]      then open http://127.0.0.1:8093/
     \\
-    \\  --root <path>         Directory to scan. Default: /
+    \\  --root <path>         Directory to scan. Default: {s}
     \\  -p, --port <port>     Port to listen on, on 127.0.0.1. Default: 8093
-    \\  --threads <n>         Scanner threads. Default: one per logical CPU
+    \\  --threads <n>         Scanner threads. Default: {s}
     \\  --allow-host <name>   Also accept requests for this host name (see
     \\                        Remote access). Repeatable.
     \\  -h, --help            Show this help.
     \\
-    \\Values can be given as `--flag value` or `--flag=value`. Run it with sudo
-    \\to include directories you can't read.
+    \\Values can be given as `--flag value` or `--flag=value`. {s}
     \\
     \\## Remote access
     \\
@@ -263,10 +274,10 @@ const help_text =
     \\  1       could not start; the reason is on stderr
     \\  2       bad command line
     \\  128+n   stopped by signal n (130 for Ctrl-C)
-;
+, .{ platform.default_root, platform.threads_help, platform.reading_help });
 
 const Options = struct {
-    root: []const u8 = "/",
+    root: []const u8 = platform.default_root,
     port: u16 = 8093,
     workers_count: usize,
     allowed_hosts: []const []const u8 = &.{},
@@ -285,7 +296,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
         }
     }
 
-    var options: Options = .{ .workers_count = std.Thread.getCpuCount() catch 4 };
+    var options: Options = .{ .workers_count = platform.defaultWorkersCount() };
 
     var allowed_hosts: std.ArrayList([]const u8) = .empty;
 
@@ -569,9 +580,7 @@ const Tree = struct {
     root: Atomic(*Node),
 
     /// The scan stays on the root's mount; see `isOnRootMount`.
-    mount_id: u64,
-
-    device: Device,
+    mount: platform.Mount,
 
     /// What the page learns besides the tree; see `Status`.
     status: Atomic(*const Status),
@@ -613,7 +622,7 @@ const Tree = struct {
         snapshot_path: [:0]const u8,
         workers_count: usize,
     ) !*Tree {
-        const status = statPath(root_path, 0, .{ .TYPE = true, .MNT_ID = true }) orelse {
+        const status = platform.statPath(root_path) orelse {
             return error.RootUnreadable;
         };
 
@@ -631,8 +640,7 @@ const Tree = struct {
             .snapshot_path = snapshot_path,
             .workers_count = workers_count,
             .root = undefined,
-            .mount_id = status.mnt_id,
-            .device = .of(status),
+            .mount = .of(status),
             .status = .init(first_status),
             .rescan_requests_count = started_us,
         };
@@ -653,20 +661,12 @@ const Tree = struct {
         tree.root = .init(root);
     }
 
-    /// `isOnRootMount` tells whether an entry belongs to the scan. An entry
-    /// with something mounted over it has another mount ID: another
-    /// filesystem, or a folder or file of this one shown a second time (a
-    /// bind mount, as chroot jails use). A bind mount's files count where
-    /// they really are, or not at all when that is outside the root.
-    ///
-    /// A btrfs subvolume can share its parent's mount but has a device of
-    /// its own. It stays out, as `du -x` leaves it out: snapshots are
-    /// subvolumes too, and would count everything they share again. Before
-    /// Linux 5.8, `statx` reports no mount IDs, so they read 0 and only the
-    /// device tells mounts apart.
-    fn isOnRootMount(tree: *const Tree, status: linux.Statx) bool {
-        return status.mnt_id == tree.mount_id and
-            std.meta.eql(Device.of(status), tree.device);
+    /// `isOnRootMount` tells whether an entry belongs to the scan, rather
+    /// than being something mounted inside it: another filesystem, or on
+    /// Linux, a folder or file of this one shown a second time. What tells
+    /// them apart differs by platform; see `Mount.holds` in platform/.
+    fn isOnRootMount(tree: *const Tree, status: platform.Status) bool {
+        return tree.mount.holds(status);
     }
 
     /// `publishStatus` makes `status` what the page sees; see `Status`.
@@ -779,11 +779,11 @@ const Status = struct {
 
 /// A file, by its filesystem and inode number, whatever its names.
 const Inode = struct {
-    device: Device,
+    device: u64,
     number: u64,
 
-    fn of(status: linux.Statx) Inode {
-        return .{ .device = .of(status), .number = status.ino };
+    fn of(status: platform.Status) Inode {
+        return .{ .device = status.device, .number = status.inode };
     }
 };
 
@@ -794,15 +794,6 @@ const Inode = struct {
 const PartlyHiddenFile = struct {
     hidden_count: u32,
     chosen_key: u64,
-};
-
-const Device = struct {
-    major: u32,
-    minor: u32,
-
-    fn of(status: linux.Statx) Device {
-        return .{ .major = status.dev_major, .minor = status.dev_minor };
-    }
 };
 
 /// `TotalsChange` is a change to a node's totals. `bytes` wraps around, so
@@ -1085,24 +1076,14 @@ const Server = struct {
 
             // Waiting at most a second for a request frees retired memory
             // soon even while no page is open.
-            var listening: [1]linux.pollfd = .{.{
-                .fd = socket,
-                .events = linux.POLL.IN,
-                .revents = 0,
-            }};
-
-            const ready_count = linux.poll(&listening, listening.len, 1000);
-            if (linux.errno(ready_count) != .SUCCESS or ready_count == 0) {
+            if (!platform.waitFor(socket, .readable, 1000)) {
                 continue;
             }
 
-            const accept_rc = linux.accept4(socket, null, null, linux.SOCK.CLOEXEC);
-            if (linux.errno(accept_rc) != .SUCCESS) {
+            const fd = platform.accept(socket) orelse {
                 continue;
-            }
-
-            const fd: i32 = @intCast(accept_rc);
-            defer _ = linux.close(fd);
+            };
+            defer platform.close(fd);
 
             var connection: Connection = .init(fd, &read_buffer, &write_buffer);
 
@@ -1307,9 +1288,9 @@ const Connection = struct {
         try connection.writer.flush();
     }
 
-    /// `waitFor` waits until the socket is ready for `events`, and tells
+    /// `waitFor` waits until the socket is ready for `readiness`, and tells
     /// whether it is, rather than the deadline having passed.
-    fn waitFor(connection: *Connection, events: i16) bool {
+    fn waitFor(connection: *Connection, readiness: platform.Readiness) bool {
         const now_ms = monotonicMs();
         if (now_ms >= connection.deadline_ms) {
             return false;
@@ -1317,10 +1298,7 @@ const Connection = struct {
 
         const remaining_ms = connection.deadline_ms - now_ms;
 
-        var ready: [1]linux.pollfd = .{.{ .fd = connection.fd, .events = events, .revents = 0 }};
-        const ready_count = linux.poll(&ready, ready.len, @intCast(remaining_ms));
-
-        return linux.errno(ready_count) == .SUCCESS and ready_count == 1;
+        return platform.waitFor(connection.fd, readiness, @intCast(remaining_ms));
     }
 
     fn stream(
@@ -1344,14 +1322,13 @@ const Connection = struct {
         var vectors: [8]std.posix.iovec = undefined;
         const vectors_count, const data_size = try reader.writableVectorPosix(&vectors, data);
 
-        if (!connection.waitFor(linux.POLL.IN)) {
+        if (!connection.waitFor(.readable)) {
             return error.ReadFailed;
         }
 
-        const read_rc = linux.readv(connection.fd, &vectors, @intCast(vectors_count));
-        if (linux.errno(read_rc) != .SUCCESS) {
+        const read_rc = platform.readv(connection.fd, vectors[0..vectors_count]) orelse {
             return error.ReadFailed;
-        }
+        };
 
         if (read_rc == 0) {
             return error.EndOfStream;
@@ -1383,25 +1360,13 @@ const Connection = struct {
         var sent_size: usize = 0;
 
         while (sent_size < bytes.len) {
-            if (!connection.waitFor(linux.POLL.OUT)) {
+            if (!connection.waitFor(.writable)) {
                 return error.WriteFailed;
             }
 
-            const unsent = bytes[sent_size..];
-            const send_rc = linux.sendto(
-                connection.fd,
-                unsent.ptr,
-                unsent.len,
-                linux.MSG.NOSIGNAL,
-                null,
-                0,
-            );
-
-            if (linux.errno(send_rc) != .SUCCESS) {
+            sent_size += platform.send(connection.fd, bytes[sent_size..]) orelse {
                 return error.WriteFailed;
-            }
-
-            sent_size += send_rc;
+            };
         }
     }
 };
@@ -1434,44 +1399,6 @@ fn requestHeader(request: *const std.http.Server.Request, header_name: []const u
     }
 
     return null;
-}
-
-/// `listenLocal` opens the server's socket, on 127.0.0.1 at `port`.
-fn listenLocal(port: u16) !i32 {
-    const socket_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(socket_rc) != .SUCCESS) {
-        return error.SocketFailed;
-    }
-
-    const socket: i32 = @intCast(socket_rc);
-    errdefer _ = linux.close(socket);
-
-    const reuse: u32 = 1;
-    _ = linux.setsockopt(
-        socket,
-        linux.SOL.SOCKET,
-        linux.SO.REUSEADDR,
-        std.mem.asBytes(&reuse),
-        @sizeOf(u32),
-    );
-
-    const address: linux.sockaddr.in = .{
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = std.mem.nativeToBig(u32, 0x7f000001),
-    };
-
-    switch (linux.errno(linux.bind(socket, @ptrCast(&address), @sizeOf(linux.sockaddr.in)))) {
-        .SUCCESS => {},
-        .ADDRINUSE => return error.AddressInUse,
-        .ACCES => return error.AccessDenied,
-        else => return error.BindFailed,
-    }
-
-    if (linux.errno(linux.listen(socket, 16)) != .SUCCESS) {
-        return error.ListenFailed;
-    }
-
-    return socket;
 }
 
 /// `RescanRequest` is a folder the page asked to scan again. Requests are
@@ -1652,16 +1579,11 @@ fn writeStatus(tree: *Tree, out: *std.Io.Writer, status: *const Status) std.Io.W
         });
     }
 
-    var disk: Statfs = undefined;
-    const statfs_rc = linux.syscall2(.statfs, @intFromPtr(tree.root_path.ptr), @intFromPtr(&disk));
-
-    // Some FUSE and network filesystems report sizes without limits, whose
-    // product would overflow; they show as the largest size instead.
-    if (statfs_rc == 0) {
+    if (platform.diskSpace(tree.root_path)) |disk| {
         try out.print(",\"disk\":{{\"total\":{d},\"free\":{d},\"available\":{d}}}", .{
-            disk.blocks *| disk.frsize,
-            disk.bfree *| disk.frsize,
-            disk.bavail *| disk.frsize,
+            disk.total,
+            disk.free,
+            disk.available,
         });
     }
 }
@@ -1926,18 +1848,7 @@ const Wakeup = struct {
         _ = wakeup.sleepers_count.fetchAdd(1, .seq_cst);
         defer _ = wakeup.sleepers_count.fetchSub(1, .seq_cst);
 
-        var timeout: linux.timespec = undefined;
-        const timeout_pointer: ?*const linux.timespec = if (timeout_ns) |duration_ns| pointer: {
-            timeout = .{
-                .sec = @intCast(duration_ns / std.time.ns_per_s),
-                .nsec = @intCast(duration_ns % std.time.ns_per_s),
-            };
-
-            break :pointer &timeout;
-        } else null;
-
-        const wait_op: linux.FUTEX_OP = .{ .cmd = .WAIT, .private = true };
-        _ = linux.futex_4arg(&wakeup.word.raw, wait_op, seen, timeout_pointer);
+        platform.futexWait(&wakeup.word, seen, timeout_ns);
     }
 
     /// `signal` tells every sleeper that what it waits for may have
@@ -1947,8 +1858,7 @@ const Wakeup = struct {
         _ = wakeup.word.fetchAdd(1, .seq_cst);
 
         if (wakeup.sleepers_count.load(.seq_cst) > 0) {
-            const wake_op: linux.FUTEX_OP = .{ .cmd = .WAKE, .private = true };
-            _ = linux.futex_3arg(&wakeup.word.raw, wake_op, std.math.maxInt(i32));
+            platform.futexWakeAll(&wakeup.word);
         }
     }
 };
@@ -1983,7 +1893,7 @@ fn coordinate(tree: *Tree) void {
                 saveSnapshot(tree) catch {};
             }
 
-            linux.exit_group(@intCast(128 + signal));
+            platform.exit(@intCast(128 + signal));
         }
 
         if (tree.rescan_request.swap(null, .acq_rel)) |request| {
@@ -2061,19 +1971,19 @@ fn rescan(tree: *Tree, request: *RescanRequest) bool {
 /// `isScannableFolder` tells whether `path` is a folder on the scanned mount.
 /// It reads the entry as the workers do, so it mounts nothing on the way.
 fn isScannableFolder(tree: *const Tree, path: [:0]const u8) bool {
-    const status = statPath(path, Worker.statx_flags, .{ .TYPE = true, .MNT_ID = true }) orelse {
+    const status = platform.statAsEntry(path) orelse {
         return false;
     };
 
-    return linux.S.ISDIR(status.mode) and tree.isOnRootMount(status);
+    return status.is_folder and tree.isOnRootMount(status);
 }
 
 fn isDirOnDisk(path: [:0]const u8) bool {
-    const status = statPath(path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }) orelse {
+    const status = platform.statPath(path) orelse {
         return false;
     };
 
-    return linux.S.ISDIR(status.mode);
+    return status.is_folder;
 }
 
 const ScanMode = enum { live, staged };
@@ -2286,8 +2196,8 @@ fn runScan(
 
     // A folder's own inode blocks count toward it. Workers count them for
     // the folders they find, and this counts them for the start.
-    if (statPath(path, linux.AT.SYMLINK_NOFOLLOW, .{ .BLOCKS = true })) |status| {
-        start.bytes.store(status.blocks * 512, .monotonic);
+    if (platform.statPath(path)) |status| {
+        start.bytes.store(status.bytes, .monotonic);
     }
 
     _ = scan.queue.outstanding.fetchAdd(1, .monotonic);
@@ -2346,7 +2256,7 @@ fn installExitHandlers() void {
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = onExitSignal },
         .mask = std.posix.sigemptyset(),
-        .flags = linux.SA.RESTART,
+        .flags = std.posix.SA.RESTART,
     };
     std.posix.sigaction(.INT, &action, null);
     std.posix.sigaction(.TERM, &action, null);
@@ -2356,7 +2266,7 @@ fn onExitSignal(signal: std.posix.SIG) callconv(.c) void {
     const number: u32 = @intFromEnum(signal);
 
     if (exit_signal.swap(number, .acq_rel) != 0) {
-        linux.exit_group(@intCast(128 + number));
+        platform.exit(@intCast(128 + number));
     }
 
     idle_wakeup.signal();
@@ -2407,6 +2317,8 @@ const Scan = struct {
     }
 
     fn work(scan: *Scan, worker_index: usize) void {
+        platform.initScanThread();
+
         var worker: Worker = .{ .scan = scan, .arena = &scan.memory.arenas[worker_index] };
         defer worker.deinit();
 
@@ -2457,23 +2369,8 @@ const Worker = struct {
 
     // ── Buffers ──
 
-    entries_buffer: [64 * 1024]u8 = undefined,
-    path_buffer: [linux.PATH_MAX]u8 = undefined,
-
-    /// An entry's `statx` doesn't follow a symbolic link or trigger an
-    /// automount, and takes a network filesystem's cached attributes.
-    const statx_flags = linux.AT.SYMLINK_NOFOLLOW |
-        linux.AT.NO_AUTOMOUNT |
-        linux.AT.STATX_DONT_SYNC;
-
-    const statx_mask: linux.STATX = .{
-        .TYPE = true,
-        .MODE = true,
-        .NLINK = true,
-        .INO = true,
-        .BLOCKS = true,
-        .MNT_ID = true,
-    };
+    entries_buffer: [64 * 1024]u8 align(8) = undefined,
+    path_buffer: [platform.path_max]u8 = undefined,
 
     fn deinit(worker: *Worker) void {
         worker.folders.deinit(Scan.scratch);
@@ -2493,8 +2390,8 @@ const Worker = struct {
             return 0;
         };
 
-        const fd = switch (openDir(path)) {
-            .fd => |fd| fd,
+        var listing = switch (platform.openFolder(path, &worker.entries_buffer, tree.mount)) {
+            .listing => |listing| listing,
 
             // A folder that was removed or replaced since its parent was
             // listed stays an empty folder until the next scan.
@@ -2505,8 +2402,14 @@ const Worker = struct {
 
                 return 0;
             },
+
+            .mount_point => {
+                markMountPoint(folder);
+
+                return 0;
+            },
         };
-        defer _ = linux.close(fd);
+        defer listing.close();
 
         worker.indexPredecessorChildren(item.predecessor);
         const found_start = worker.folders.items.len;
@@ -2515,49 +2418,18 @@ const Worker = struct {
         var pending: PendingTotals = .{};
         var entries_count: u64 = 0;
 
-        while (true) {
-            // An exit discards the scan anyway, so the listing stops between
-            // batches rather than holding up the exit to finish a folder of
-            // hundreds of thousands of entries.
-            if (exit_signal.load(.monotonic) != 0) {
-                break;
-            }
-
-            const read_size = linux.getdents64(
-                fd,
-                &worker.entries_buffer,
-                worker.entries_buffer.len,
-            );
-
-            if (linux.errno(read_size) != .SUCCESS or read_size == 0) {
-                break;
-            }
-
-            var offset: usize = 0;
-
-            while (offset < read_size) {
-                const entry: *align(1) const linux.dirent64 = @ptrCast(
-                    &worker.entries_buffer[offset],
-                );
-
-                const name_offset = offset + @offsetOf(linux.dirent64, "name");
-                const name_z: [*:0]const u8 = @ptrCast(&worker.entries_buffer[name_offset]);
-
-                offset += entry.reclen;
-
-                const name = std.mem.span(name_z);
-                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
-                    continue;
-                }
-
+        // An exit discards the scan anyway, so the listing stops between
+        // batches rather than holding up the exit to finish a folder of
+        // hundreds of thousands of entries.
+        while (exit_signal.load(.monotonic) == 0 and listing.readBatch()) {
+            while (listing.next()) |entry| {
                 entries_count += 1;
                 pending.entries_count += 1;
 
-                var status: linux.Statx = undefined;
-                const statx_rc = linux.statx(fd, name_z, statx_flags, statx_mask, &status);
-                if (linux.errno(statx_rc) != .SUCCESS) {
+                const name = entry.name;
+                const status = entry.status orelse {
                     continue;
-                }
+                };
 
                 // A mount point is shown but counts nothing.
                 if (!tree.isOnRootMount(status)) {
@@ -2566,8 +2438,8 @@ const Worker = struct {
                     continue;
                 }
 
-                if (linux.S.ISDIR(status.mode)) {
-                    pending.bytes += worker.addSubfolder(folder, name, status.blocks * 512);
+                if (status.is_folder) {
+                    pending.bytes += worker.addSubfolder(folder, name, status.bytes);
                 } else {
                     // Every name of a file counts as a file.
                     const name_bytes = worker.nameBytes(status, path, name);
@@ -2600,7 +2472,7 @@ const Worker = struct {
                     pending.bytes += bytes;
                     pending.files_count += 1;
 
-                    if (worker.scan.is_full and status.nlink > 1) {
+                    if (worker.scan.is_full and status.links_count > 1) {
                         if (node) |counted_by| {
                             worker.scan.linked_files.record(
                                 status,
@@ -2694,17 +2566,17 @@ const Worker = struct {
     /// `hidden_shares`, which also takes the division's remainder.
     fn nameBytes(
         worker: *Worker,
-        status: linux.Statx,
+        status: platform.Status,
         folder_path: []const u8,
         name: []const u8,
     ) NameBytes {
-        const bytes = status.blocks * 512;
+        const bytes = status.bytes;
 
-        if (status.nlink <= 1) {
+        if (status.links_count <= 1) {
             return .{ .share = bytes };
         }
 
-        const even_share = bytes / status.nlink;
+        const even_share = bytes / status.links_count;
 
         if (worker.scan.is_full) {
             return .{ .share = even_share };
@@ -2718,7 +2590,7 @@ const Worker = struct {
             return .{ .share = even_share };
         }
 
-        const visible_count = status.nlink -| file.hidden_count;
+        const visible_count = status.links_count -| file.hidden_count;
 
         return .{ .share = even_share, .hidden_shares = bytes -| even_share * visible_count };
     }
@@ -2913,32 +2785,12 @@ fn markUnreadable(folder: *Node) void {
     addToTotals(folder, .{ .unreadable_count = 1 });
 }
 
-const OpenedDir = union(enum) {
-    fd: i32,
-
-    /// The path no longer leads to a folder: it was removed, or replaced by
-    /// a file or a symbolic link.
-    vanished,
-
-    /// The folder can't be opened: no permission, or another error.
-    denied,
-};
-
-fn openDir(path: [*:0]const u8) OpenedDir {
-    const flags: linux.O = .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    };
-
-    const rc = linux.openat(linux.AT.FDCWD, path, flags, 0);
-
-    return switch (linux.errno(rc)) {
-        .SUCCESS => .{ .fd = @intCast(rc) },
-        .NOENT, .NOTDIR, .LOOP => .vanished,
-        else => .denied,
-    };
+/// `markMountPoint` marks a folder that opened into another mount, which
+/// only some platforms find this late; see `OpenedFolder` in platform/. It
+/// keeps the bytes its parent's listing gave it: those of the folder under
+/// the mount, which is on the scanned filesystem.
+fn markMountPoint(folder: *Node) void {
+    folder.kind.store(.mount_point, .monotonic);
 }
 
 /// `WorkQueue` holds the folders the workers share. `outstanding` counts
@@ -3037,7 +2889,7 @@ const LinkedFiles = struct {
 
     /// `record` notes one name of a file. Without memory to note it, the
     /// file's names keep their shares.
-    fn record(linked_files: *LinkedFiles, status: linux.Statx, key: u64, counted_by: *Node) void {
+    fn record(linked_files: *LinkedFiles, status: platform.Status, key: u64, counted_by: *Node) void {
         const inode: Inode = .of(status);
         const shard_index: usize = @truncate(inode.number *% 0x9E3779B97F4A7C15 >> 58);
         const shard = &linked_files.shards[shard_index];
@@ -3051,9 +2903,9 @@ const LinkedFiles = struct {
 
         if (!entry.found_existing) {
             entry.value_ptr.* = .{
-                .names_count = status.nlink,
+                .names_count = status.links_count,
                 .seen_count = 1,
-                .bytes = status.blocks * 512,
+                .bytes = status.bytes,
                 .chosen_key = key,
                 .chosen = counted_by,
             };
@@ -3150,22 +3002,24 @@ fn saveSnapshot(tree: *Tree) !void {
 
     // Two diskviews scanning the same root write the same snapshot; each
     // writes its own temporary file, and the last rename wins.
-    var tmp_path_buffer: [linux.PATH_MAX]u8 = undefined;
+    var tmp_path_buffer: [platform.path_max]u8 = undefined;
     const tmp_path = try std.fmt.bufPrintSentinel(
         &tmp_path_buffer,
         "{s}.{d}.tmp",
-        .{ tree.snapshot_path, linux.getpid() },
+        .{ tree.snapshot_path, platform.processId() },
         0,
     );
 
     // A file left there by an earlier process with this ID, or something
     // another user put there when the snapshot is under /tmp, is removed
-    // rather than opened: `createFile` follows no link.
-    _ = linux.unlinkat(linux.AT.FDCWD, tmp_path, 0);
+    // rather than opened: `createFile` follows no link. Only its owner can
+    // read it: a snapshot names the folders of everything the scan could
+    // read.
+    platform.removeFile(tmp_path);
 
-    const fd = try createFile(tmp_path);
-    defer _ = linux.close(fd);
-    errdefer _ = linux.unlinkat(linux.AT.FDCWD, tmp_path, 0);
+    const fd = try platform.createFile(tmp_path);
+    defer platform.close(fd);
+    errdefer platform.removeFile(tmp_path);
 
     var buffer: [256 * 1024]u8 = undefined;
     var file_writer: FileWriter = .init(fd, &buffer);
@@ -3177,16 +3031,7 @@ fn saveSnapshot(tree: *Tree) !void {
     try writeSnapshotNode(writer, tree.root.load(.acquire));
     try writer.flush();
 
-    const rename_rc = linux.renameat(
-        linux.AT.FDCWD,
-        tmp_path,
-        linux.AT.FDCWD,
-        tree.snapshot_path,
-    );
-
-    if (linux.errno(rename_rc) != .SUCCESS) {
-        return error.RenameFailed;
-    }
+    try platform.rename(tmp_path, tree.snapshot_path);
 }
 
 fn writeSnapshotNode(writer: *std.Io.Writer, node: *Node) std.Io.Writer.Error!void {
@@ -3208,8 +3053,11 @@ fn writeSnapshotNode(writer: *std.Io.Writer, node: *Node) std.Io.Writer.Error!vo
 /// `loadSnapshot` reads the snapshot into memory of its own and makes its
 /// root the tree's.
 fn loadSnapshot(tree: *Tree) !void {
-    const contents = try mapFile(tree.snapshot_path);
-    defer unmapFile(contents);
+    // A snapshot of a whole disk is tens of MB, which a mapping reads without
+    // copying it to the heap first. The file must not shrink while it is
+    // mapped; snapshots are only ever replaced by a rename.
+    const contents = try platform.mapFile(tree.snapshot_path);
+    defer platform.unmapFile(contents);
 
     var reader: std.Io.Reader = .fixed(contents);
     if (!std.mem.eql(u8, try reader.take(snapshot_magic.len), snapshot_magic)) {
@@ -3245,7 +3093,7 @@ fn readSnapshotNode(
     parent: ?*Node,
     depth: usize,
 ) ReadSnapshotError!*Node {
-    if (depth > linux.PATH_MAX) {
+    if (depth > platform.path_max) {
         return error.SnapshotUnreadable;
     }
 
@@ -3255,7 +3103,7 @@ fn readSnapshotNode(
     const entries_count = try reader.takeInt(u32, .little);
     const children_count = try reader.takeInt(u32, .little);
     const name_size = try reader.takeInt(u32, .little);
-    if (name_size > linux.PATH_MAX) {
+    if (name_size > platform.path_max) {
         return error.SnapshotUnreadable;
     }
 
@@ -3290,40 +3138,26 @@ fn readSnapshotNode(
     return node;
 }
 
-// ─── Linux ────────────────────────────────────────────────────────────────
+// ─── System ───────────────────────────────────────────────────────────────
 //
-// diskview calls Linux directly rather than through `std.Io`; see `main`.
-// These are the calls that more than one part of it makes, or that stand in
-// for one `std.Io` operation.
+// diskview calls the system directly rather than through `std.Io`; see
+// `main`, and platform/ for the calls. These are what more than one part of
+// diskview builds on them, or what stands in for one `std.Io` operation.
 
 // ── Clocks ──
 
 /// `monotonicMs` reads a clock that only moves forward, in milliseconds
 /// from an unspecified start. Deadlines and durations use it.
 fn monotonicMs() u64 {
-    const time = readClock(.MONOTONIC);
-
-    return @as(u64, @intCast(time.sec)) * std.time.ms_per_s +
-        @as(u64, @intCast(time.nsec)) / std.time.ns_per_ms;
+    return platform.readClockNs(.monotonic) / std.time.ns_per_ms;
 }
 
 fn unixSeconds() i64 {
-    return @intCast(readClock(.REALTIME).sec);
+    return @intCast(platform.readClockNs(.realtime) / std.time.ns_per_s);
 }
 
 fn unixMicroseconds() u64 {
-    const time = readClock(.REALTIME);
-
-    return @as(u64, @intCast(time.sec)) * std.time.us_per_s +
-        @as(u64, @intCast(time.nsec)) / std.time.ns_per_us;
-}
-
-/// `readClock` reads one of the clocks every Linux has, which can't fail.
-fn readClock(clock: linux.clockid_t) linux.timespec {
-    var time: linux.timespec = undefined;
-    _ = linux.clock_gettime(clock, &time);
-
-    return time;
+    return platform.readClockNs(.realtime) / std.time.ns_per_us;
 }
 
 // ── Files ──
@@ -3333,13 +3167,12 @@ fn writeAll(fd: i32, bytes: []const u8) std.Io.Writer.Error!void {
     var unwritten = bytes;
 
     while (unwritten.len > 0) {
-        const write_rc = linux.write(fd, unwritten.ptr, unwritten.len);
+        const written = platform.write(fd, unwritten) catch |err| switch (err) {
+            error.Interrupted => continue,
+            error.WriteFailed => return error.WriteFailed,
+        };
 
-        switch (linux.errno(write_rc)) {
-            .SUCCESS => unwritten = unwritten[write_rc..],
-            .INTR => {},
-            else => return error.WriteFailed,
-        }
+        unwritten = unwritten[written..];
     }
 }
 
@@ -3399,28 +3232,10 @@ fn drainTo(
     return sent_size;
 }
 
-/// `createFile` creates the file `path`, which must not exist yet, for
-/// writing. Only its owner can read it: a snapshot names the folders of
-/// everything the scan could read.
-fn createFile(path: [:0]const u8) !i32 {
-    const open_rc = linux.openat(linux.AT.FDCWD, path, .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .EXCL = true,
-        .CLOEXEC = true,
-    }, 0o600);
-
-    if (linux.errno(open_rc) != .SUCCESS) {
-        return error.CreateFailed;
-    }
-
-    return @intCast(open_rc);
-}
-
 /// `createParentFolders` creates the folders above `path` that don't exist,
 /// for their owner alone.
 fn createParentFolders(path: []const u8) !void {
-    var buffer: [linux.PATH_MAX]u8 = undefined;
+    var buffer: [platform.path_max]u8 = undefined;
     if (path.len >= buffer.len) {
         return error.NameTooLong;
     }
@@ -3433,113 +3248,8 @@ fn createParentFolders(path: []const u8) !void {
 
     while (std.mem.findScalarPos(u8, path, start, '/')) |slash| : (start = slash + 1) {
         buffer[slash] = 0;
-        const mkdir_rc = linux.mkdirat(linux.AT.FDCWD, @ptrCast(&buffer), 0o700);
-        buffer[slash] = '/';
+        defer buffer[slash] = '/';
 
-        switch (linux.errno(mkdir_rc)) {
-            .SUCCESS, .EXIST => {},
-            else => return error.CreateFolderFailed,
-        }
+        try platform.createFolder(@ptrCast(&buffer));
     }
 }
-
-/// `mapFile` maps the whole file at `path` into memory, read-only, for
-/// `unmapFile` to release. A snapshot of a whole disk is tens of MB, which
-/// a mapping reads without copying it to the heap first. The file must not
-/// shrink while it is mapped; snapshots are only ever replaced by a rename.
-fn mapFile(path: [:0]const u8) ![]const u8 {
-    const open_rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(open_rc) != .SUCCESS) {
-        return error.OpenFailed;
-    }
-
-    const fd: i32 = @intCast(open_rc);
-    defer _ = linux.close(fd);
-
-    var status: linux.Statx = undefined;
-    const statx_rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &status);
-
-    if (linux.errno(statx_rc) != .SUCCESS or status.size == 0) {
-        return error.ReadFailed;
-    }
-
-    const map_rc = linux.mmap(null, status.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-    if (linux.errno(map_rc) != .SUCCESS) {
-        return error.ReadFailed;
-    }
-
-    const contents: [*]const u8 = @ptrFromInt(map_rc);
-
-    return contents[0..status.size];
-}
-
-fn unmapFile(contents: []const u8) void {
-    _ = linux.munmap(contents.ptr, contents.len);
-}
-
-/// `statPath` reads what `mask` asks for about the file at `path`, or
-/// returns null when it can't.
-fn statPath(path: [*:0]const u8, flags: u32, mask: linux.STATX) ?linux.Statx {
-    var status: linux.Statx = undefined;
-    const statx_rc = linux.statx(linux.AT.FDCWD, path, flags, mask, &status);
-    if (linux.errno(statx_rc) != .SUCCESS) {
-        return null;
-    }
-
-    return status;
-}
-
-/// `realPath` gives the absolute path of the file at `path`, without `.`,
-/// `..` or symbolic links. That is the path /proc/self/fd shows for the
-/// file once it is open, which is how musl's `realpath` finds it too.
-fn realPath(allocator: std.mem.Allocator, path: []const u8) ![:0]const u8 {
-    const path_z = try allocator.dupeZ(u8, path);
-
-    const open_rc = linux.openat(linux.AT.FDCWD, path_z, .{ .PATH = true, .CLOEXEC = true }, 0);
-
-    switch (linux.errno(open_rc)) {
-        .SUCCESS => {},
-        .NOENT, .NOTDIR => return error.FileNotFound,
-        .ACCES => return error.AccessDenied,
-        else => return error.Unexpected,
-    }
-
-    const fd: i32 = @intCast(open_rc);
-    defer _ = linux.close(fd);
-
-    var link_buffer: [32]u8 = undefined;
-    const link = std.fmt.bufPrintSentinel(&link_buffer, "/proc/self/fd/{d}", .{fd}, 0) catch {
-        unreachable;
-    };
-
-    var buffer: [linux.PATH_MAX]u8 = undefined;
-    const readlink_rc = linux.readlink(link, &buffer, buffer.len);
-    if (linux.errno(readlink_rc) != .SUCCESS) {
-        return error.ProcUnreadable;
-    }
-
-    // A full buffer may hold only the start of the path.
-    if (readlink_rc == buffer.len) {
-        return error.NameTooLong;
-    }
-
-    return allocator.dupeZ(u8, buffer[0..readlink_rc]);
-}
-
-// ── Filesystems ──
-
-/// Linux's `struct statfs` on 64-bit targets, which `std.os.linux` lacks.
-const Statfs = extern struct {
-    type: i64,
-    bsize: i64,
-    blocks: u64,
-    bfree: u64,
-    bavail: u64,
-    files: u64,
-    ffree: u64,
-    fsid: [2]i32,
-    namelen: i64,
-    frsize: u64,
-    flags: i64,
-    spare: [4]i64,
-};

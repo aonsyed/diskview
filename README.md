@@ -3,7 +3,8 @@
 A treemap UI for `du`, about 10x faster.
 
 diskview scans a disk on all cores and shows what is using the space in your
-browser. It is one small (~167 KiB) static binary for Linux.
+browser. It is one small (~167 KiB) static binary for Linux. It runs on
+macOS too.
 
 ![diskview showing /home/calvin](docs/screenshot.png)
 
@@ -43,6 +44,25 @@ Open <http://127.0.0.1:8093/> on your own machine. Ctrl-C stops diskview.
 
 With Tailscale, run `tailscale serve --bg 8093` on the server and open
 `https://<host>.<tailnet>.ts.net/`.
+
+## Run it on a Mac
+
+`zig build release` builds diskview on a Mac too. On Linux,
+`zig build release -Dtarget=aarch64-macos` builds it for Apple silicon
+Macs, and `-Dtarget=x86_64-macos` for Intel Macs.
+
+On macOS, diskview differs in a few ways:
+
+- It scans `/System/Volumes/Data` by default. That volume holds everything
+  but macOS itself. `/` is the read-only system volume, and folders such
+  as `/Users` lead from it into the data volume.
+- It starts at most 6 scanning threads. APFS lists folders under locks
+  that the whole system shares, so more threads make a scan slower.
+- `sudo` doesn't read the folders macOS protects, such as
+  `~/Library/Mail`. Give your terminal Full Disk Access in System Settings,
+  under Privacy & Security.
+- It doesn't download files that are only in iCloud. Folders whose
+  contents are only in iCloud show as unreadable.
 
 ## Using it
 
