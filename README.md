@@ -8,23 +8,61 @@ macOS too.
 
 ![diskview showing /home/calvin](docs/screenshot.png)
 
-## Build and run it
+## Installation
 
-You need [Zig](https://ziglang.org/) 0.16.
+### Prebuilt binaries
+
+Each [release](https://github.com/calvinalkan/diskview/releases) has
+binaries for Linux and macOS, on x86-64 and arm64:
+
+```sh
+curl -fLo diskview https://github.com/calvinalkan/diskview/releases/latest/download/diskview-x86_64-linux
+chmod +x diskview
+```
+
+For another one, replace `x86_64-linux` with `aarch64-linux`,
+`x86_64-macos`, or `aarch64-macos` for Apple silicon. Each release's
+`SHA256SUMS` lists their checksums.
+
+The Mac binaries aren't notarized, so macOS refuses to run one downloaded
+with a browser. A download with `curl` runs, and
+`xattr -d com.apple.quarantine diskview` lets a browser download run too.
+Homebrew, below, avoids this.
+
+### Build from source
+
+With [Homebrew](https://brew.sh/), on macOS or Linux:
+
+```sh
+brew tap calvinalkan/diskview https://github.com/calvinalkan/diskview
+brew install diskview
+```
+
+`brew upgrade diskview` then builds each new release.
+
+Or with [Zig](https://ziglang.org/) 0.16:
 
 ```sh
 zig build release
-zig-out/bin/diskview
 ```
 
-Open <http://127.0.0.1:8093/>.
+That builds `zig-out/bin/diskview`. With `-Dtarget=aarch64-linux`,
+`-Dtarget=x86_64-macos` or `-Dtarget=aarch64-macos`, it builds diskview for
+another system.
+
+## Usage
+
+Start diskview and open <http://127.0.0.1:8093/>. That's `./diskview` for
+a downloaded binary, `diskview` from Homebrew, and `zig-out/bin/diskview`
+after a Zig build.
 
 The first scan of a whole disk takes about ten seconds. diskview caches the
 last scan in `~/.cache/diskview`. The next start shows that scan at once while
 a new scan runs. Every folder then shows how much it grew or shrank.
 
-diskview scans `/` by default. To scan one folder or use another port, run
-`zig-out/bin/diskview --root ~/code --port 8094`. `--help` lists every flag.
+diskview scans `/` by default, and `/System/Volumes/Data` on macOS. To scan
+one folder or use another port, run `diskview --root ~/code --port 8094`.
+`--help` lists every flag.
 
 diskview reads with the permissions of the user who starts it. Folders it
 can't read have red stripes, and every folder above says how many it holds.
@@ -32,11 +70,11 @@ Run it with `sudo` to read everything.
 
 ## Run it on a server
 
-The binary runs on any x86-64 Linux. Copy it to the server and run it
-through SSH.
+The Linux binaries run on any x86-64 or arm64 Linux. Copy one to the server,
+or download it there, and run it through SSH.
 
 ```sh
-scp zig-out/bin/diskview root@your-server:
+scp diskview root@your-server:
 ssh -t -L 8093:127.0.0.1:8093 root@your-server ./diskview
 ```
 
@@ -46,10 +84,6 @@ With Tailscale, run `tailscale serve --bg 8093` on the server and open
 `https://<host>.<tailnet>.ts.net/`.
 
 ## Run it on a Mac
-
-`zig build release` builds diskview on a Mac too. On Linux,
-`zig build release -Dtarget=aarch64-macos` builds it for Apple silicon
-Macs, and `-Dtarget=x86_64-macos` for Intel Macs.
 
 On macOS, diskview differs in a few ways:
 

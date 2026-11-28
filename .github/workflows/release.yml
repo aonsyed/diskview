@@ -1,0 +1,72 @@
+# Builds diskview for Linux and macOS, on x86-64 and arm64. Zig
+# cross-compiles all four on one Linux runner.
+#
+# - Pushing a tag such as v0.1.0 publishes a GitHub release with the four
+#   binaries and their SHA256SUMS, and then points the Homebrew formula,
+#   Formula/diskview.rb on master, at the tag's source.
+# - "Run workflow" on the Actions tab builds them without a release; the
+#   run's page offers them as one artifact.
+#
+# The binaries are named without a version, so the latest release's are
+# at stable URLs, such as
+# https://github.com/calvinalkan/diskview/releases/latest/download/diskview-x86_64-linux.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      # `zig build release` also fails when a binary outgrows its size limit.
+      - name: Build
+        run: |
+          mkdir dist
+          for target in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
+            zig build release -Dtarget="$target" --prefix "out/$target"
+            cp "out/$target/bin/diskview" "dist/diskview-$target"
+          done
+          cd dist
+          sha256sum diskview-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: diskview
+          path: dist/
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes dist/*
+
+      # Homebrew reads the formula from master. The `sed` replaces the
+      # stable version's `url` and `sha256`, or adds them after `homepage`
+      # the first time. Pushing needs master to accept pushes from Actions.
+      - name: Point the Homebrew formula at this release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          url="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          sha256=$(curl -fsSL "$url" | sha256sum | cut -d ' ' -f 1)
+          git fetch --depth=1 origin master
+          git checkout -B master FETCH_HEAD
+          sed -i -e '/^  url "/d' -e '/^  sha256 "/d' \
+            -e "/^  homepage \"/a\\  url \"$url\"\\n  sha256 \"$sha256\"" Formula/diskview.rb
+          git add Formula/diskview.rb
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "chore(release): point Homebrew formula at $GITHUB_REF_NAME"
+          git push origin master
