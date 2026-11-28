@@ -3,58 +3,39 @@
 A treemap UI for `du`, about 10x faster.
 
 diskview scans a disk on all cores and shows what is using the space in your
-browser. It is one small (~167 KiB) static binary for Linux. It runs on
-macOS too.
+browser. It is one small (~167 KiB) static binary for Linux and macOS.
 
 ![diskview showing /home/calvin](docs/screenshot.png)
 
 ## Installation
 
-### Prebuilt binaries
-
-Each [release](https://github.com/calvinalkan/diskview/releases) has
-binaries for Linux and macOS, on x86-64 and arm64:
+On Linux, download the binary for your machine:
 
 ```sh
-curl -fLo diskview https://github.com/calvinalkan/diskview/releases/latest/download/diskview-x86_64-linux
+curl -fsSLo diskview https://github.com/calvinalkan/diskview/releases/latest/download/diskview-$(uname -m)-linux
 chmod +x diskview
 ```
 
-For another one, replace `x86_64-linux` with `aarch64-linux`,
-`x86_64-macos`, or `aarch64-macos` for Apple silicon. Each release's
-`SHA256SUMS` lists their checksums.
-
-The Mac binaries aren't notarized, so macOS refuses to run one downloaded
-with a browser. A download with `curl` runs, and
-`xattr -d com.apple.quarantine diskview` lets a browser download run too.
-Homebrew, below, avoids this.
-
-### Build from source
-
-With [Homebrew](https://brew.sh/), on macOS or Linux:
+On macOS, or with Homebrew on Linux:
 
 ```sh
 brew tap calvinalkan/diskview https://github.com/calvinalkan/diskview
 brew install diskview
 ```
 
-`brew upgrade diskview` then builds each new release.
+Each [release](https://github.com/calvinalkan/diskview/releases) also has
+the Mac binaries, and `SHA256SUMS`. macOS runs a Mac binary downloaded
+with `curl`, but not with a browser, as it isn't notarized.
 
-Or with [Zig](https://ziglang.org/) 0.16:
-
-```sh
-zig build release
-```
-
-That builds `zig-out/bin/diskview`. With `-Dtarget=aarch64-linux`,
-`-Dtarget=x86_64-macos` or `-Dtarget=aarch64-macos`, it builds diskview for
-another system.
+To build diskview yourself, run `zig build release` with
+[Zig](https://ziglang.org/) 0.16. It writes `zig-out/bin/diskview`, and
+`-Dtarget=aarch64-macos` and the like build it for another system.
 
 ## Usage
 
-Start diskview and open <http://127.0.0.1:8093/>. That's `./diskview` for
-a downloaded binary, `diskview` from Homebrew, and `zig-out/bin/diskview`
-after a Zig build.
+Run `./diskview`, or `diskview` from Homebrew, and open
+<http://127.0.0.1:8093/>. Double-click a box to open its folder,
+right-click it for more, and press `?` for every shortcut.
 
 The first scan of a whole disk takes about ten seconds. diskview caches the
 last scan in `~/.cache/diskview`. The next start shows that scan at once while
@@ -68,58 +49,36 @@ diskview reads with the permissions of the user who starts it. Folders it
 can't read have red stripes, and every folder above says how many it holds.
 Run it with `sudo` to read everything.
 
-## Run it on a server
-
-The Linux binaries run on any x86-64 or arm64 Linux. Copy one to the server,
-or download it there, and run it through SSH.
+### On a server
 
 ```sh
-scp diskview root@your-server:
-ssh -t -L 8093:127.0.0.1:8093 root@your-server ./diskview
+# Log in, with diskview's port forwarded to your machine.
+ssh -L 8093:127.0.0.1:8093 root@your-server
+
+# On the server: download the binary for its CPU, and start it.
+curl -fsSLo diskview https://github.com/calvinalkan/diskview/releases/latest/download/diskview-$(uname -m)-linux
+chmod +x diskview
+./diskview
 ```
 
-Open <http://127.0.0.1:8093/> on your own machine. Ctrl-C stops diskview.
+Then open <http://127.0.0.1:8093/> on your machine. Ctrl-C stops diskview.
+
+If you already have the Linux binary for the server, for example because
+the server can't reach GitHub, copy it there instead of downloading it:
+
+```sh
+# On your machine: copy the binary to the server.
+scp diskview root@your-server:
+
+# Log in as above, and start it.
+ssh -L 8093:127.0.0.1:8093 root@your-server
+./diskview
+```
 
 With Tailscale, run `tailscale serve --bg 8093` on the server and open
 `https://<host>.<tailnet>.ts.net/`.
 
-## Run it on a Mac
-
-On macOS, diskview differs in a few ways:
-
-- It scans `/System/Volumes/Data` by default. That volume holds everything
-  but macOS itself. `/` is the read-only system volume, and folders such
-  as `/Users` lead from it into the data volume.
-- It starts at most 6 scanning threads. APFS lists folders under locks
-  that the whole system shares, so more threads make a scan slower.
-- `sudo` doesn't read the folders macOS protects, such as
-  `~/Library/Mail`. Give your terminal Full Disk Access in System Settings,
-  under Privacy & Security.
-- It doesn't download files that are only in iCloud. Folders whose
-  contents are only in iCloud show as unreadable.
-
-## Using it
-
-Big boxes are big folders. Double-click a box to open the folder. Backspace or
-the path at the top goes back up. Your browser's Back and Forward buttons work
-too. The list on the right shows the folder's contents, largest first. Each
-item shows its share of the folder and of the whole scan.
-
-| Key        | What it does                                               |
-| ---------- | ---------------------------------------------------------- |
-| `C`        | Copy the selected path                                     |
-| `Shift C`  | Copy the selected path, shell-quoted                       |
-| `-`, `+`   | Show fewer or more levels, like **Detail** in the toolbar  |
-| `V`        | Switch to the icicle view, with rows as in a flame graph   |
-| `R`        | Rescan the selected folder, for example after a delete     |
-| `F`        | List the largest files below the folder                    |
-| `/`        | Filter by name                                             |
-| `?`        | Show all shortcuts                                         |
-
-Right-click opens a menu. Items too small to name merge into one "N smaller"
-box. The list still shows each of them, up to 400 per folder.
-
-## What it counts
+## How disk usage is calculated
 
 Each file counts once, by the space it takes on disk.
 
@@ -135,6 +94,19 @@ Each file counts once, by the space it takes on disk.
   or newer.
 - **Shared blocks.** Reflink copies and btrfs or ZFS snapshots each count in
   full. `df` counts shared blocks once.
+
+### Differences on macOS
+
+- It scans `/System/Volumes/Data` by default. That volume holds everything
+  but macOS itself. `/` is the read-only system volume, and folders such
+  as `/Users` lead from it into the data volume.
+- It starts at most 6 scanning threads. APFS lists folders under locks
+  that the whole system shares, so more threads make a scan slower.
+- `sudo` doesn't read the folders macOS protects, such as
+  `~/Library/Mail`. Give your terminal Full Disk Access in System Settings,
+  under Privacy & Security.
+- It doesn't download files that are only in iCloud. Folders whose
+  contents are only in iCloud show as unreadable.
 
 ## Safety
 

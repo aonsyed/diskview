@@ -1,5 +1,5 @@
 # Homebrew builds diskview from source with this formula, and this
-# repository is its tap; see "Build from source" in the README. The release
+# repository is its tap; see "Installation" in the README. The release
 # workflow points `url` and `sha256` at each new tag, after `homepage`.
 class Diskview < Formula
   desc "Treemap UI for du, about 10x faster"
