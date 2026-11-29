@@ -67,26 +67,61 @@ All three projects are MIT, like this fork; the borrowings are theirs.
 
 ## Benchmarks
 
-Raced in Docker over a generated fixture of **1.33M entries and 17.7
-GiB**, shaped like a developer's disk (600 checkouts with `.git` and
-`node_modules`, thousands of cache folders, photos, albums, big files, a
-40-level-deep chain), warm page cache, median of three, 10 threads:
+Raced in Docker (privileged, so the cold round can drop the page cache)
+over a generated fixture of **1.33M entries and 18.5 GB**, shaped like a
+developer's disk — 600 checkouts with `.git` and `node_modules`,
+thousands of cache folders, photos, albums, big files, a 40-level-deep
+chain. The generator is deterministic, so reruns compare fairly.
 
-| tool | median | min |
+**Totals first, because fast and wrong is worthless.** On this fixture
+`du`, `diskus` and this fork agree on physical bytes with a **0.00%
+spread** (18,547,146,752 each). Apparent size differs only in directory
+accounting: du 15.05 GB, this fork 14.68 GB.
+
+**Cold — page cache dropped, one run each:**
+
+| tool | cold |
+|---|---|
+| diskview (this fork, --runonce) | **0.39s** |
+| diskus | 0.47s |
+| du -sm | 1.80s |
+| disktree-cli --no-cache | 2.32s |
+| diskview (upstream v0.1.0, server) | 2.36s |
+
+**Warm — median of three:**
+
+| tool | median |
+|---|---|
+| diskview (this fork, --runonce) | **0.26s** |
+| diskview (upstream v0.1.0, server) | 0.35s |
+| diskus | 0.47s |
+| du -sm | 1.82s |
+| disktree-cli --no-cache | 2.28s |
+
+**Scanner cache — same fixture, second ask:**
+
+| tool | fresh | cached |
 |---|---|---|
-| diskview (this fork) | **0.25s** | 0.25s |
-| diskview (upstream v0.1.0) | 0.30s | 0.26s |
-| diskus | 0.42s | 0.41s |
-| disktree-cli --no-cache | 1.16s | 1.14s |
-| du -sm | 1.70s | 1.69s |
+| diskview (this fork, --runonce=cache) | 0.31s | **0.02s** |
+| disktree-cli (own cache) | 2.29s | 0.18s |
 
-The fork holds parity with upstream on the small fixture and pulls ahead
-at scale — while building the full tree the browser renders, splitting
-hardlinks, tracking apparent size and newest write per node, and
-versioning snapshots, where upstream tracks one number. `diskus` prints a
-grand total and nothing else, and is still 1.7× behind. Reproduce with
-`sh scripts/bench-docker.sh`; the generator is deterministic, so reruns
-compare fairly.
+**Chaos.** A second fixture asks what happens when nothing is normal:
+Unicode, emoji and metacharacter names (including a literal newline and
+a 245-byte name), permission walls, dangling and looping symlinks,
+FIFOs, sparse files, hardlinks with a sealed second name, a
+twenty-thousand-entry folder, a 250-level chain — all scanned as an
+unprivileged user under a timeout. All five tools survive; `du`,
+`diskus` and this fork agree on physical bytes exactly; this fork alone
+also counts the 20 unreadable folders (exactly the sealed 20) and
+carries an emoji directory name through its JSON round trip.
+
+Reproduce with `sh scripts/bench-docker.sh` and
+`sh scripts/bench-chaos-docker.sh`. Methodology: upstream is timed
+through its server, which is its only front end; this fork through
+`--runonce` — the same engine without a server. `--io-uring`, the
+batched Linux read, is off by default: on a real ring it waits forever
+for completions that never arrive, and that hangs open as the next
+debug.
 
 ## Build
 
