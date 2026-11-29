@@ -1,194 +1,196 @@
 # diskview
 
-A treemap UI for `du`, about 10x faster.
+A treemap UI for `du`, about 10x faster — and in this fork, one that can
+also free what it finds.
 
-diskview scans a disk on all cores and shows what is using the space in your
-browser. It is one small (~262 KiB) static binary for Linux and macOS — and
-it can free the space it finds, with the same guard discipline as
-[disktree](https://github.com/tobi/disktree), whose removal design this fork
-follows.
+![diskview showing a home directory as a treemap](docs/screenshot.png)
 
-![diskview showing /home/calvin](docs/screenshot.png)
+## Where this comes from
 
-## Removal
+This is a fork of [calvinalkan/diskview](https://github.com/calvinalkan/diskview)
+by Calvin Alkan, and nearly everything good in the room is his: the
+parallel scanner and its bulk-syscall platform layer, the browser UI, the
+snapshot cache, the bind-mount and hardlink accounting, and the HTTP
+server with its DNS-rebinding and CSRF hardening. The fork keeps his
+design and builds on it. If you want the small, read-only original, use
+his — it is excellent.
 
-Find what is filling a disk, mark what should go, and remove it — with the
-volume's free space in view the whole time.
+The removal workflow and its guard discipline follow
+[disktree](https://github.com/tobi/disktree) by Tobi Lütke — the
+mark → review → commit flow, the rules in his `removal.rs`, and the idea
+of colouring by kind of data from his `classify.rs`. The parallel scan
+follows [dust](https://github.com/bootandy/dust), as upstream's does.
+Both projects are MIT, like this fork; the borrowings are theirs.
 
-- Press `x` (or Space) to mark or unmark what the pointer rests on, `m` to
-  review the list, then **Move to trash** — or **Delete permanently**, which
-  always asks first in the browser. Marking is a set in the page; nothing
-  happens until the review's commit, and the server checks every path again
-  on its side.
-- The guard rules follow disktree's `removal.rs`: only paths under the
-  scanned root can be removed; the scanned root, the filesystem root, your
-  home folder and everything holding it, system trees (`/usr`, `/nix/store`,
-  Homebrew, …), and anything a disk is mounted inside refuse. Symlinks are
-  unlinked, never followed; nothing is passed through a shell; missing
-  information refuses.
-- Trash by default: macOS moves to `~/.Trash`, Linux to the XDG trash with a
-  `.trashinfo` record. A trash on another volume refuses rather than copy.
-- Removal requests need a per-launch token the page gets with the status and
-  sends as a header, which a cross-site form cannot set — on top of the Host
-  and origin checks the server already made.
-- Start with `--read-only` to turn the removal endpoints off entirely.
+## What the fork adds
 
-Colour in the map means a *kind* of data — code, agent scratch, toolchains,
-synced folders, git, media, documents, caches — and a diagonal hatch marks
-space that can plausibly be had back, independent of colour. The strip under
-the toolbar is the legend, and names the largest reclaimable folders in view.
-The classification runs in the page, on the names the tree already carries;
-its tables follow disktree's `classify.rs`.
+- **Removal.** Press `x` (or Space) to mark what should go, `m` to review
+  the list, then **Move to trash** — or **Delete permanently**, which
+  always asks first. Nothing happens until the review's commit, and the
+  server checks every path again on its side. The guards refuse the
+  scanned root, the filesystem root, your home folder and everything
+  holding it, system trees (`/usr`, `/nix/store`, Homebrew, …), and
+  anything a disk is mounted inside. Symlinks are unlinked, never
+  followed; nothing is passed through a shell; missing information
+  refuses. Trash by default: `~/.Trash` on macOS, the XDG trash with a
+  `.trashinfo` record on Linux, the Recycle Bin through the shell on
+  Windows. A trash on another volume refuses rather than copy. Removal
+  requests need a per-launch token the page sends as a header, which a
+  cross-site form cannot set. Start with `--read-only` to turn the
+  removal endpoints off entirely.
+- **Apparent size and age.** Every node carries what `ls -l` shows next
+  to the disk usage `du` counts, and its newest write. `D` switches what
+  size means; `A` colours by the last write — this week, this month,
+  this year, older — while area stays size.
+- **Kinds of data.** Colour means code, agent scratch, toolchains, synced
+  folders, git, media, documents, caches; a diagonal hatch marks space
+  that can plausibly be had back. The legend strip names the largest
+  reclaimable folders in view. The classification runs in the page, on
+  the names the tree already carries.
+- **Widening.** `W` scans the folder above the tree's own root, grafting
+  the measured tree into the wider one read for nothing — widening from
+  `~` to `/` costs only what `/` holds beyond `~`.
+- **io_uring on Linux.** When the kernel offers a ring, a scan thread
+  reads a folder's statuses in batched submissions instead of a statx per
+  entry, and falls back to the plain path whenever the ring isn't
+  offered, with nothing lost.
+- **Windows.** The scan walks with `GetFileInformationByHandleEx`, which
+  hands each entry's name, file id, allocation, shown size and last write
+  over in one call; trash is the Recycle Bin; junctions stay out of the
+  scan like any other mount. Cross-compiles with
+  `zig build -Dtarget=x86_64-windows`. Still ahead: the NTFS
+  master-file-table fast path an administrator's whole-drive scan can
+  take, as WizTree does.
+
+## Benchmarks
+
+Raced in Docker over a generated 653k-file, 10 GiB fixture shaped like a
+developer's disk (checkouts with `.git` and `node_modules`, caches,
+photos, albums, big files), warm page cache, median of three, on 10
+threads:
+
+| tool | median |
+|---|---|
+| diskview (this fork) | **0.12s** |
+| diskview (upstream v0.1.0) | 0.12s |
+| disktree-cli --no-cache | 0.50s |
+| du -sm | 0.72s |
+
+Reproduce with `sh scripts/bench-docker.sh`. The fork carries removal,
+apparent/age, widening and io_uring and sits at parity with the original
+on its own benchmark.
+
+## Build
+
+Build from source — the fork doesn't cut binaries yet:
+
+```sh
+git clone https://github.com/aonsyed/diskview
+cd diskview
+zig build release        # zig-out/bin/diskview, Zig 0.16
+```
+
+`-Dtarget=x86_64-windows`, `-Dtarget=aarch64-windows` and the like build
+for another system. For the original read-only tool with prebuilt
+binaries and a Homebrew formula, see
+[upstream's releases](https://github.com/calvinalkan/diskview/releases).
+
+## Use
+
+Run the binary and open <http://127.0.0.1:8093/>. Double-click a box to
+open its folder, right-click it for more, and press `?` for every
+shortcut. The keys this fork adds:
+
+| key | does |
+| --- | --- |
+| `x` / space | mark or unmark what the pointer rests on |
+| `m` | review what is marked, then trash or delete |
+| `d` | disk usage, or apparent size |
+| `a` | colour by the last write |
+| `w` | widen the scan to the folder above, keeping what is measured |
+
+The rest is upstream's tool: the first scan of a whole disk takes about
+ten seconds; the last scan is cached in `~/.cache/diskview` and shows at
+once on the next start, with how much each folder grew or shrank;
+`--root` scans one folder, `--port` chooses another port; `sudo` reads
+what your user can't, and folders that stayed unreadable are marked.
+`--read-only` keeps this fork's removal endpoints off.
+
+### On a server
+
+The browser UI reaches anything, so a server needs only the binary and
+an SSH tunnel — everything below is upstream's deployment story, carried
+forward:
+
+```sh
+ssh -L 8093:127.0.0.1:8093 root@your-server   # log in, port forwarded
+curl -fsSLo diskview https://github.com/calvinalkan/diskview/releases/latest/download/diskview-$(uname -m)-linux
+./diskview
+```
+
+Then open <http://127.0.0.1:8093/> on your machine. With Tailscale,
+`tailscale serve --bg 8093` works too.
+
+## How disk usage is calculated
+
+Upstream's accounting, carried forward:
+
+- **Hard links.** A file with several names is split evenly across them.
+  Names in folders you can't read leave their share to a name diskview
+  does see — for example, snapd keeps a second name of every snap that
+  only root can read.
+- **Mounts.** The scan stays on the mount you scan. Other disks and bind
+  mounts inside it show as mount points and are not scanned, so their
+  files count once, where they really are — which `du -x` gets wrong for
+  bind mounts. Telling bind mounts apart needs Linux 5.8 or newer.
+- **Shared blocks.** Reflink copies and btrfs or ZFS snapshots each count
+  in full; `df` counts shared blocks once.
+- **Apparent size.** What `ls -l` shows, holes included, added with the
+  same hardlink splitting as disk usage.
+- **On macOS**, the scan starts at `/System/Volumes/Data`, uses at most
+  six threads (APFS folder locks make more slower), needs Full Disk
+  Access for the folders macOS protects, and never downloads iCloud-only
+  files. On Windows, allocation comes from NTFS and hidden means a dot or
+  the hidden attribute.
+
+## Safety
+
+The scan is read-only and always was. What this fork adds is a removal
+path, and its safety is the part that matters:
+
+- Nothing is removed until a review you opened names it and you commit;
+  the permanent path asks again in the browser.
+- The server re-checks every path itself, from its own tree and the disk,
+  at removal time. The page's list is a request, never an instruction.
+- The guards refuse more than permissions allow, because packages and the
+  system own folders a root user could delete; see the list under
+  *What the fork adds*.
+- Trash is the default; permanent delete is the one that asks twice.
+- Removal requests carry a per-launch token in a header a cross-site form
+  cannot set, and the server still answers only Host names other websites
+  can't have — an IP address, `localhost`, a name without dots, a
+  `*.ts.net` name — so a website can neither read your folder names
+  through DNS rebinding nor start scans or removals through CSRF.
+- `--read-only` turns removal off entirely, and then this is upstream's
+  tool again: the only file it writes is its last scan in
+  `~/.cache/diskview`, listening on 127.0.0.1 only. `--allow-host` names
+  a proxy, as upstream's does.
 
 ## Tests
 
 The removal tests delete real files, so they only run inside a container,
-never on the host: `make test` builds a small image (Debian plus Zig), runs
-the guard, trash and permanent-deletion unit tests with a scratch root, then
-drives the whole removal flow over HTTP — token refusals, a trash with its
-`.trashinfo` record, a scanned-root refusal, a permanent tree deletion — and
-checks on the disk what survived. Needs docker.
-
-## What the scanner does now
-
-Every node in the tree carries its **apparent size** (what `ls -l` shows)
-and its **newest write**, next to the disk usage `du` counts. The page
-switches what size means with `D`, and colours by the last write with `A` —
-this week, this month, this year, older — while area stays size. The scan
-snapshot carries both, and a folder's age is its newest write anywhere
-under it, kept as the scan runs rather than worked out afterwards.
-
-A scan **widens with what it has**: widening from `~` to `/` (or any
-ancestor — press `W`) grows a fresh tree for the wider folder and grafts
-the measured tree into it read for nothing, so the second walk costs only
-what the wider folder holds beyond it.
-
-On Linux, when the kernel offers a ring, a scan thread reads a folder's
-statuses with **io_uring** — one batched submission per slice of each
-directory's entries instead of a statx per entry — and falls back to the
-plain statx path whenever the ring isn't offered, with nothing lost.
-
-## Platforms
-
-Windows joins Linux and macOS: the scan walks with `GetFileInformationByHandleEx`,
-which hands each entry's name, file id, allocation, shown size and last
-write over in one call; trash is the Recycle Bin, through the shell, and
-junctions stay out of the scan like any other mount. The Windows build
-cross-compiles (`zig build -Dtarget=x86_64-windows`) and runs the same
-browser page. Still ahead: the NTFS master-file-table fast path an
-administrator's whole-drive scan can take, as WizTree does.
-
-## Installation
-
-On Linux, download the binary for your machine:
+never on the host:
 
 ```sh
-curl -fsSLo diskview https://github.com/calvinalkan/diskview/releases/latest/download/diskview-$(uname -m)-linux
-chmod +x diskview
+make test    # docker; guard rules, trash, permanent deletion, e2e over HTTP
 ```
 
-On macOS, or with Homebrew on Linux:
+A Debian-plus-Zig image runs the unit tests against a scratch root, then
+drives the whole removal flow over HTTP — token refusals, a trash with
+its `.trashinfo` record, a scanned-root refusal, a permanent tree
+deletion — and checks on the disk what survived. `sh
+scripts/bench-docker.sh` runs the benchmark race.
 
-```sh
-brew tap calvinalkan/diskview https://github.com/calvinalkan/diskview
-brew install diskview
-```
+## License
 
-Each [release](https://github.com/calvinalkan/diskview/releases) also has
-the Mac binaries, and `SHA256SUMS`. macOS runs a Mac binary downloaded
-with `curl`, but not with a browser, as it isn't notarized.
-
-To build diskview yourself, run `zig build release` with
-[Zig](https://ziglang.org/) 0.16. It writes `zig-out/bin/diskview`, and
-`-Dtarget=aarch64-macos` and the like build it for another system.
-
-## Usage
-
-Run `./diskview`, or `diskview` from Homebrew, and open
-<http://127.0.0.1:8093/>. Double-click a box to open its folder,
-right-click it for more, and press `?` for every shortcut.
-
-The first scan of a whole disk takes about ten seconds. diskview caches the
-last scan in `~/.cache/diskview`. The next start shows that scan at once while
-a new scan runs. Every folder then shows how much it grew or shrank.
-
-diskview scans `/` by default, and `/System/Volumes/Data` on macOS. To scan
-one folder or use another port, run `diskview --root ~/code --port 8094`.
-`--help` lists every flag.
-
-diskview reads with the permissions of the user who starts it. Folders it
-can't read have red stripes, and every folder above says how many it holds.
-Run it with `sudo` to read everything.
-
-### On a server
-
-```sh
-# Log in, with diskview's port forwarded to your machine.
-ssh -L 8093:127.0.0.1:8093 root@your-server
-
-# On the server: download the binary for its CPU, and start it.
-curl -fsSLo diskview https://github.com/calvinalkan/diskview/releases/latest/download/diskview-$(uname -m)-linux
-chmod +x diskview
-./diskview
-```
-
-Then open <http://127.0.0.1:8093/> on your machine. Ctrl-C stops diskview.
-
-If you already have the Linux binary for the server, for example because
-the server can't reach GitHub, copy it there instead of downloading it:
-
-```sh
-# On your machine: copy the binary to the server.
-scp diskview root@your-server:
-
-# Log in as above, and start it.
-ssh -L 8093:127.0.0.1:8093 root@your-server
-./diskview
-```
-
-With Tailscale, run `tailscale serve --bg 8093` on the server and open
-`https://<host>.<tailnet>.ts.net/`.
-
-## How disk usage is calculated
-
-Each file counts once, by the space it takes on disk.
-
-- **Hard links.** A file with several names is split evenly across them. Some
-  names are in folders you can't read or outside the scanned folder. Those
-  names leave their share to a name diskview does see. For example, snapd
-  keeps a second name of every snap that only root can read.
-- **Mounts.** diskview stays on the mount you scan. It shows other disks and
-  bind mounts inside that mount as mount points and does not scan them. Their
-  files count once, where they really are. `du -x` stops only at other disks,
-  so it counts bind-mounted folders again. The chroot jails for SFTP users on
-  hosting servers are bind mounts. Telling bind mounts apart needs Linux 5.8
-  or newer.
-- **Shared blocks.** Reflink copies and btrfs or ZFS snapshots each count in
-  full. `df` counts shared blocks once.
-
-### Differences on macOS
-
-- It scans `/System/Volumes/Data` by default. That volume holds everything
-  but macOS itself. `/` is the read-only system volume, and folders such
-  as `/Users` lead from it into the data volume.
-- It starts at most 6 scanning threads. APFS lists folders under locks
-  that the whole system shares, so more threads make a scan slower.
-- `sudo` doesn't read the folders macOS protects, such as
-  `~/Library/Mail`. Give your terminal Full Disk Access in System Settings,
-  under Privacy & Security.
-- It doesn't download files that are only in iCloud. Folders whose
-  contents are only in iCloud show as unreadable.
-
-## Safety
-
-- diskview never changes or deletes files. The only file it writes is its last
-  scan in `~/.cache/diskview`, and only you can read that file.
-- It listens on 127.0.0.1 only.
-- It answers only Host names that other websites can't have. Those are an IP
-  address, `localhost`, a name without dots, and a `*.ts.net` name. A website
-  open in your browser therefore can't read your folder names through DNS
-  rebinding.
-- A rescan must come from the diskview page itself, so other websites can't
-  start scans through CSRF.
-- Behind your own proxy, pass the proxy's name with
-  `--allow-host disk.example.com`.
+MIT, as upstream's is.
