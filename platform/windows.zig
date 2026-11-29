@@ -483,7 +483,6 @@ pub const OpenedFolder = union(enum) {
 };
 
 pub fn openFolder(path: [*:0]const u8, buffer: []align(8) u8, mount: Mount) OpenedFolder {
-    _ = buffer;
 
     var wide_buffer: [path_max]u16 = undefined;
     const wide = wideOf(&wide_buffer, std.mem.span(path)) catch {
@@ -530,6 +529,7 @@ pub fn openFolder(path: [*:0]const u8, buffer: []align(8) u8, mount: Mount) Open
     return .{ .listing = .{
         .handle = handle,
         .device = folder.device,
+        .buffer = buffer,
     } };
 }
 
@@ -554,8 +554,10 @@ pub const Listing = struct {
     handle: HANDLE,
     device: u64,
 
-    /// The batch's bytes, and where reading stands in it.
-    buffer: [64 * 1024]u8 align(8) = undefined,
+    /// The batch's bytes, read into the caller's buffer, and where
+    /// reading stands in it. The listing itself stays small: it is passed
+    /// by value on every folder open.
+    buffer: []align(8) u8,
     size: usize = 0,
     offset: usize = 0,
 
@@ -576,8 +578,8 @@ pub const Listing = struct {
         if (GetFileInformationByHandleEx(
             listing.handle,
             file_id_extd_directory_information,
-            &listing.buffer,
-            listing.buffer.len,
+            @ptrCast(listing.buffer.ptr),
+            @intCast(listing.buffer.len),
         ) == 0) {
             // The end of the folder comes as a failed call; anything else
             // ends the listing too, as one unreadable tail.

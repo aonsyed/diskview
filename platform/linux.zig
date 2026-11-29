@@ -34,6 +34,14 @@ pub fn defaultWorkersCount() usize {
 /// and every listing falls back to one statx per entry, as before.
 threadlocal var thread_ring: ?*linux.IoUring = null;
 
+/// The read-ahead buffers the ring's answers land in, one set per scan
+/// thread, outside the listing: a listing is passed and returned by value,
+/// and carrying 64 KiB of statuses inside it would memcpy that on every
+/// folder open, ring or no ring. One listing is read at a time on a
+/// thread, so the sharing is safe.
+threadlocal var thread_statuses: ?[]linux.Statx = null;
+threadlocal var thread_status_bits: ?[]u8 = null;
+
 /// Linux needs no setup before a scan; see the macOS `init`.
 pub fn init() void {}
 
@@ -52,6 +60,17 @@ pub fn initScanThread() void {
 
     stored.* = ring;
     thread_ring = stored;
+
+    thread_statuses = std.heap.page_allocator.alloc(linux.Statx, statuses_max) catch {
+        return;
+    };
+
+    thread_status_bits = std.heap.page_allocator.alloc(u8, statuses_max / 8) catch {
+        std.heap.page_allocator.free(thread_statuses.?);
+        thread_statuses = null;
+
+        return;
+    };
 }
 
 /// `doneScanThread` frees the thread's ring; scan threads live as long as
@@ -62,6 +81,24 @@ pub fn doneScanThread() void {
         ring.deinit();
         thread_ring = null;
     }
+
+    if (thread_statuses) |statuses| {
+        std.heap.page_allocator.free(statuses);
+        thread_statuses = null;
+    }
+
+    if (thread_status_bits) |bits| {
+        std.heap.page_allocator.free(bits);
+        thread_status_bits = null;
+    }
+}
+
+inline fn bitTest(bits: []u8, slot: usize) bool {
+    return bits[slot / 8] & @as(u8, 1) << @intCast(slot % 8) != 0;
+}
+
+inline fn bitSet(bits: []u8, slot: usize) void {
+    bits[slot / 8] |= @as(u8, 1) << @intCast(slot % 8);
 }
 
 // ── Entries ──
@@ -222,10 +259,11 @@ pub const Listing = struct {
     size: usize = 0,
     offset: usize = 0,
 
-    /// The statuses the ring read ahead, and which arrived whole. A slot
-    /// serves the entry of its number in this batch.
-    statuses: [statuses_max]linux.Statx = undefined,
-    status_valid: [statuses_max]bool = @splat(false),
+    /// The ring's read-ahead answers and which arrived whole, borrowed
+    /// from the thread for this listing's lifetime. Null when no ring
+    /// engaged, which costs the plain path nothing.
+    statuses: ?[]linux.Statx = null,
+    status_bits: ?[]u8 = null,
     slot: usize = 0,
 
     /// `readBatch` reads the next batch of entries, and tells whether there
@@ -240,7 +278,6 @@ pub const Listing = struct {
         listing.size = read_size;
         listing.offset = 0;
         listing.slot = 0;
-        @memset(&listing.status_valid, false);
 
         listing.readAhead();
 
@@ -257,6 +294,18 @@ pub const Listing = struct {
         const ring = thread_ring orelse {
             return;
         };
+
+        const statuses = thread_statuses orelse {
+            return;
+        };
+
+        const bits = thread_status_bits orelse {
+            return;
+        };
+
+        @memset(bits, 0);
+        listing.statuses = statuses;
+        listing.status_bits = bits;
 
         var slot: usize = 0;
         var offset: usize = 0;
@@ -283,7 +332,7 @@ pub const Listing = struct {
 
             // The slot rides in the completion's user data, so the answers
             // find their places however the kernel orders them.
-            sqe.prep_statx(@intCast(listing.fd), name_z, entry_flags, status_mask, &listing.statuses[slot]);
+            sqe.prep_statx(@intCast(listing.fd), name_z, entry_flags, status_mask, &statuses[slot]);
             sqe.user_data = slot;
 
             slot += 1;
@@ -292,7 +341,7 @@ pub const Listing = struct {
             // A slice of this size keeps one wait short and the queue
             // deeper than the kernel's own batching.
             if (submitted == 64) {
-                if (!listing.awaitSlice(ring, submitted)) {
+                if (!awaitSlice(ring, bits, submitted)) {
                     return;
                 }
 
@@ -301,13 +350,13 @@ pub const Listing = struct {
         }
 
         if (submitted != 0) {
-            _ = listing.awaitSlice(ring, submitted);
+            _ = awaitSlice(ring, bits, submitted);
         }
     }
 
     /// `awaitSlice` submits what was queued and waits for its answers,
     /// then marks the slots that arrived whole.
-    fn awaitSlice(listing: *Listing, ring: *linux.IoUring, submitted: usize) bool {
+    fn awaitSlice(ring: *linux.IoUring, bits: []u8, submitted: usize) bool {
         _ = ring.submit_and_wait(@intCast(submitted)) catch {
             return false;
         };
@@ -327,7 +376,7 @@ pub const Listing = struct {
             for (completions[0..count]) |*cqe| {
                 const slot: usize = @intCast(cqe.user_data);
                 if (slot < statuses_max and cqe.res >= 0) {
-                    listing.status_valid[slot] = true;
+                    bitSet(bits, slot);
                 }
 
                 ring.cqe_seen(cqe);
@@ -360,10 +409,12 @@ pub const Listing = struct {
             // The ring read this slot ahead; what it couldn't reads here,
             // one statx, as every entry did before the ring existed.
             var status: linux.Statx = undefined;
-            const arrived = listing.slot < statuses_max and listing.status_valid[listing.slot];
+            const arrived = listing.slot < statuses_max and
+                listing.status_bits != null and
+                bitTest(listing.status_bits.?, listing.slot);
 
             if (arrived) {
-                status = listing.statuses[listing.slot];
+                status = listing.statuses.?[listing.slot];
             } else {
                 const statx_rc = linux.statx(listing.fd, name_z, entry_flags, status_mask, &status);
                 if (linux.errno(statx_rc) != .SUCCESS) {

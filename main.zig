@@ -958,6 +958,199 @@ const RemovalBatch = struct {
     paths: [][:0]u8,
 };
 
+/// `RemovalBody` is what the page sends with a removal: the mode and the
+/// paths it marked.
+const RemovalBody = struct {
+    mode: RemovalReport.Mode,
+    paths: [][:0]u8,
+};
+
+/// `parseRemovalBody` reads the removal request. JSON of one fixed shape,
+/// so the reader is a walk, not a library: an object with `mode`, a
+/// string, and `paths`, an array of strings. Anything else refuses, which
+/// is also the answer to every escape this reader doesn't carry: the page
+/// builds the body with `JSON.stringify`, whose escapes for paths are
+/// exactly the seven here.
+///
+/// The keys and the mode live in `scratch`, which dies with the request.
+/// The paths live in `gpa`, because the removal thread reads them after
+/// the connection is gone and the report names them after that.
+fn parseRemovalBody(
+    scratch: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    body: []const u8,
+) error{ BadBody, OutOfMemory }!RemovalBody {
+    var rest = skipWhitespace(body);
+
+    rest = skipLiteral(rest, "{") catch return error.BadBody;
+
+    var mode: ?RemovalReport.Mode = null;
+    var paths: std.ArrayList([:0]u8) = .empty;
+
+    while (true) {
+        rest = skipWhitespace(rest);
+
+        if (rest.len == 0) {
+            return error.BadBody;
+        }
+
+        // The object's end, or the next key.
+        if (rest[0] == '}') {
+            break;
+        }
+
+        if (rest[0] == ',') {
+            rest = skipWhitespace(rest[1..]);
+            continue;
+        }
+
+        const key = try readJsonString(scratch, rest);
+        rest = skipWhitespace(key.rest);
+
+        rest = skipLiteral(rest, ":") catch return error.BadBody;
+        rest = skipWhitespace(rest);
+
+        if (std.mem.eql(u8, key.text, "mode")) {
+            const value = try readJsonString(scratch, rest);
+            rest = value.rest;
+
+            mode = parseMode(value.text) orelse return error.BadBody;
+            rest = skipWhitespace(value.rest);
+        } else if (std.mem.eql(u8, key.text, "paths")) {
+            rest = skipLiteral(rest, "[") catch return error.BadBody;
+
+            while (true) {
+                rest = skipWhitespace(rest);
+
+                if (rest.len == 0) {
+                    return error.BadBody;
+                }
+
+                if (rest[0] == ']') {
+                    rest = rest[1..];
+                    break;
+                }
+
+                if (rest[0] == ',') {
+                    rest = rest[1..];
+                    continue;
+                }
+
+                const path = try readJsonString(gpa, rest);
+                rest = skipWhitespace(path.rest);
+
+                try paths.append(gpa, try gpa.dupeZ(u8, path.text));
+            }
+        } else {
+            // A key the reader doesn't know: refuse rather than guess.
+            return error.BadBody;
+        }
+    }
+
+    const parsed_mode = mode orelse {
+        return error.BadBody;
+    };
+
+    return .{ .mode = parsed_mode, .paths = try paths.toOwnedSlice(gpa) };
+}
+
+fn skipWhitespace(body: []const u8) []const u8 {
+    var rest = body;
+
+    while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t' or rest[0] == '\n' or rest[0] == '\r')) {
+        rest = rest[1..];
+    }
+
+    return rest;
+}
+
+fn skipLiteral(body: []const u8, literal: []const u8) error{BadBody}![]const u8 {
+    if (!std.mem.startsWith(u8, body, literal)) {
+        return error.BadBody;
+    }
+
+    return body[literal.len..];
+}
+
+/// What reading a JSON string left: its bytes, and where the body
+/// continues.
+const ReadJsonString = struct {
+    text: []const u8,
+    rest: []const u8,
+};
+
+fn readJsonString(arena: std.mem.Allocator, body: []const u8) error{ BadBody, OutOfMemory }!ReadJsonString {
+    if (body.len == 0 or body[0] != '"') {
+        return error.BadBody;
+    }
+
+    var text: std.ArrayList(u8) = .empty;
+    var index: usize = 1;
+
+    while (index < body.len) {
+        const byte = body[index];
+
+        if (byte == '"') {
+            return .{ .text = try text.toOwnedSlice(arena), .rest = body[index + 1 ..] };
+        }
+
+        if (byte == '\\') {
+            index += 1;
+            if (index >= body.len) {
+                return error.BadBody;
+            }
+
+            switch (body[index]) {
+                '"' => try text.append(arena, '"'),
+                '\\' => try text.append(arena, '\\'),
+                '/' => try text.append(arena, '/'),
+                'b' => try text.append(arena, 8),
+                'f' => try text.append(arena, 12),
+                'n' => try text.append(arena, '\n'),
+                'r' => try text.append(arena, '\r'),
+                't' => try text.append(arena, '\t'),
+
+                'u' => {
+                    // Four hex digits, one Basic Multilingual Plane
+                    // character. A path with a surrogate pair never comes
+                    // from the page, whose names carry the replacement
+                    // character already; one here refuses.
+                    if (index + 4 >= body.len) {
+                        return error.BadBody;
+                    }
+
+                    const code = std.fmt.parseInt(u21, body[index + 1 .. index + 5], 16) catch {
+                        return error.BadBody;
+                    };
+
+                    if (code >= 0xD800 and code <= 0xDFFF) {
+                        return error.BadBody;
+                    }
+
+                    var encoded: [4]u8 = undefined;
+                    const length = std.unicode.utf8Encode(code, &encoded) catch {
+                        return error.BadBody;
+                    };
+
+                    try text.appendSlice(arena, encoded[0..length]);
+                    index += 4;
+                },
+
+                else => return error.BadBody,
+            }
+
+            index += 1;
+
+            continue;
+        }
+
+        try text.append(arena, byte);
+        index += 1;
+    }
+
+    return error.BadBody;
+}
+
 fn parseMode(name: []const u8) ?RemovalReport.Mode {
     if (std.mem.eql(u8, name, "trash")) {
         return .trash;
@@ -1682,7 +1875,9 @@ const Server = struct {
 
     /// `handleRemoval` takes a review list and carries it out. The check
     /// order matters: token first, then body, then the guards, which run
-    /// again on the removal thread just before anything moves.
+    /// again on the removal thread just before anything moves. Every
+    /// refusal goes through `refuseRemoval`, so the batch claim and the
+    /// answer can't drift apart.
     fn handleRemoval(server: Server, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
         const tree = server.tree;
 
@@ -1701,10 +1896,8 @@ const Server = struct {
         // and a plain link cannot forge; together with the origin check at
         // the top of the routing, a website can only remove by guessing
         // 128 bits.
-        const provided = requestHeader(request, "x-diskview-token") orelse {
-            tree.removal_active.store(false, .release);
-            return respond(request, .forbidden, "text/plain", "missing removal token\n");
-        };
+        const provided = requestHeader(request, "x-diskview-token") orelse
+            return refuseRemoval(tree, request, .forbidden, "missing removal token\n");
 
         if (provided.len != Server.token_length or
             !std.crypto.timing_safe.eql(
@@ -1713,8 +1906,7 @@ const Server = struct {
                 server.token.?.*,
             ))
         {
-            tree.removal_active.store(false, .release);
-            return respond(request, .forbidden, "text/plain", "wrong removal token\n");
+            return refuseRemoval(tree, request, .forbidden, "wrong removal token\n");
         }
 
         var body_buffer: [16 * 1024]u8 = undefined;
@@ -1724,89 +1916,45 @@ const Server = struct {
         // thousands of paths fits far below it, and more than that is an
         // attempt, not a request.
         const body = reader.allocRemaining(arena, .limited(Server.removal_max_body)) catch |err| switch (err) {
-            error.StreamTooLong => {
-                tree.removal_active.store(false, .release);
-                return respond(request, .payload_too_large, "text/plain", "too many paths at once\n");
-            },
-            else => {
-                tree.removal_active.store(false, .release);
-                return respond(request, .bad_request, "text/plain", "unreadable body\n");
-            },
+            error.StreamTooLong =>
+                return refuseRemoval(tree, request, .payload_too_large, "too many paths at once\n"),
+            else =>
+                return refuseRemoval(tree, request, .bad_request, "unreadable body\n"),
         };
 
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch {
-            tree.removal_active.store(false, .release);
-            return respond(request, .bad_request, "text/plain", "the body is not JSON\n");
-        };
+        const parsed = parseRemovalBody(arena, tree.gpa, body) catch
+            return refuseRemoval(tree, request, .bad_request, "the body is not a removal request\n");
 
-        if (parsed != .object) {
-            tree.removal_active.store(false, .release);
-            return respond(request, .bad_request, "text/plain", "expected an object\n");
-        }
-
-        const mode_value = parsed.object.get("mode") orelse {
-            tree.removal_active.store(false, .release);
-            return respond(request, .bad_request, "text/plain", "mode is missing\n");
-        };
-
-        if (mode_value != .string) {
-            tree.removal_active.store(false, .release);
-            return respond(request, .bad_request, "text/plain", "mode is a string\n");
-        }
-
-        const mode = parseMode(mode_value.string) orelse {
-            tree.removal_active.store(false, .release);
-            return respond(request, .bad_request, "text/plain", "mode is trash or permanent\n");
-        };
-
-        const paths_value = parsed.object.get("paths") orelse {
-            tree.removal_active.store(false, .release);
-            return respond(request, .bad_request, "text/plain", "paths are missing\n");
-        };
-
-        if (paths_value != .array) {
-            tree.removal_active.store(false, .release);
-            return respond(request, .bad_request, "text/plain", "paths is an array\n");
-        }
-
-        // The paths outlive the request: the removal thread reads them
-        // after this connection is gone, and the report names them after
-        // that. They are small; like scan reports, they are never freed.
-        const paths = tree.gpa.alloc([:0]u8, paths_value.array.items.len) catch {
-            tree.removal_active.store(false, .release);
-            return respond(request, .internal_server_error, "text/plain", "out of memory\n");
-        };
-
-        var count: usize = 0;
-
-        for (paths_value.array.items) |item| {
-            if (item != .string) {
-                tree.removal_active.store(false, .release);
-                return respond(request, .bad_request, "text/plain", "paths are strings\n");
-            }
-
-            if (count == paths.len) {
-                break;
-            }
-
-            paths[count] = tree.gpa.dupeZ(u8, item.string) catch {
-                tree.removal_active.store(false, .release);
-                return respond(request, .internal_server_error, "text/plain", "out of memory\n");
-            };
-            count += 1;
-        }
+        // The parser put the paths in long-lived memory: the removal
+        // thread reads them after the connection is gone, and the report
+        // names them after that. They are small; like scan reports, they
+        // are never freed.
+        const paths = parsed.paths;
 
         const thread = std.Thread.spawn(
             .{ .stack_size = 64 << 20 },
             runRemovals,
-            .{ server, RemovalBatch{ .mode = mode, .paths = paths[0..count] } },
-        ) catch {
-            tree.removal_active.store(false, .release);
-            return respond(request, .internal_server_error, "text/plain", "can't start removal\n");
-        };
+            .{ server, RemovalBatch{ .mode = parsed.mode, .paths = paths } },
+        ) catch
+            return refuseRemoval(tree, request, .internal_server_error, "can't start removal\n");
+
         thread.detach();
 
         return respond(request, .accepted, "application/json", "{\"accepted\":true}\n");
+    }
+
+    /// `refuseRemoval` gives the batch claim back and answers. Refusals
+    /// after the claim all land here, so the claim is never held by a
+    /// request that answered no.
+    fn refuseRemoval(
+        tree: *Tree,
+        request: *std.http.Server.Request,
+        status: std.http.Status,
+        comptime message: []const u8,
+    ) !void {
+        tree.removal_active.store(false, .release);
+
+        return respond(request, status, "text/plain", message);
     }
 };
 
