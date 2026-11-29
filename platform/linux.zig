@@ -27,11 +27,42 @@ pub fn defaultWorkersCount() usize {
     return std.Thread.getCpuCount() catch 4;
 }
 
+/// The ring a scan thread lists with, created once for the thread. The
+/// listing asks it to read a folder's entries' statuses in batches, which
+/// turns thousands of waiting statx round trips into a handful of kernel
+/// passes. A ring the kernel or a seccomp rule refuses leaves this null,
+/// and every listing falls back to one statx per entry, as before.
+threadlocal var thread_ring: ?*linux.IoUring = null;
+
 /// Linux needs no setup before a scan; see the macOS `init`.
 pub fn init() void {}
 
-/// Linux needs no setup on a scanning thread; see the macOS `initScanThread`.
-pub fn initScanThread() void {}
+/// Linux sets up the scanning thread's ring here, when the kernel offers
+/// one.
+pub fn initScanThread() void {
+    var ring = linux.IoUring.init(64, 0) catch {
+        return;
+    };
+
+    const stored = std.heap.page_allocator.create(linux.IoUring) catch {
+        ring.deinit();
+
+        return;
+    };
+
+    stored.* = ring;
+    thread_ring = stored;
+}
+
+/// `doneScanThread` frees the thread's ring; scan threads live as long as
+/// one scan, and a ring left behind would hold its kernel buffers until
+/// the process ended.
+pub fn doneScanThread() void {
+    if (thread_ring) |ring| {
+        ring.deinit();
+        thread_ring = null;
+    }
+}
 
 // ── Entries ──
 
@@ -42,6 +73,13 @@ pub const Status = struct {
     /// The blocks the entry takes on disk, as `du` counts them.
     bytes: u64,
 
+    /// The size `ls -l` shows: what the bytes stand for, holes included.
+    size: u64,
+
+    /// The last write under this entry, in Unix seconds, as far back as
+    /// 2106 keeps in the tree's u32.
+    mtime: u32,
+
     links_count: u32,
     device: u64,
     inode: u64,
@@ -51,6 +89,8 @@ pub const Status = struct {
         return .{
             .is_folder = linux.S.ISDIR(status.mode),
             .bytes = status.blocks * 512,
+            .size = status.size,
+            .mtime = std.math.lossyCast(u32, status.mtime.sec),
             .links_count = status.nlink,
             .device = @as(u64, status.dev_major) << 32 | status.dev_minor,
             .inode = status.ino,
@@ -95,7 +135,9 @@ const status_mask: linux.STATX = .{
     .MODE = true,
     .NLINK = true,
     .INO = true,
+    .SIZE = true,
     .BLOCKS = true,
+    .MTIME = true,
     .MNT_ID = true,
 };
 
@@ -165,13 +207,26 @@ pub const Entry = struct {
     status: ?Status,
 };
 
+/// How many of a batch's entries the ring reads ahead. A batch fills the
+/// same 64 KiB buffer a worker keeps, and small dirents pack densely; the
+/// rest of a bigger batch reads as it always did, one statx each.
+const statuses_max = 256;
+
 /// `Listing` reads a folder's entries in batches, as `getdents64` returns
-/// them, and each entry's status as it is taken.
+/// them, and each entry's status as it is taken — or, when the thread has
+/// a ring, as the ring read them ahead of the batch, one submission per
+/// entry and one wait per slice of the batch.
 pub const Listing = struct {
     fd: i32,
     buffer: []align(8) u8,
     size: usize = 0,
     offset: usize = 0,
+
+    /// The statuses the ring read ahead, and which arrived whole. A slot
+    /// serves the entry of its number in this batch.
+    statuses: [statuses_max]linux.Statx = undefined,
+    status_valid: [statuses_max]bool = @splat(false),
+    slot: usize = 0,
 
     /// `readBatch` reads the next batch of entries, and tells whether there
     /// was one.
@@ -184,6 +239,102 @@ pub const Listing = struct {
 
         listing.size = read_size;
         listing.offset = 0;
+        listing.slot = 0;
+        @memset(&listing.status_valid, false);
+
+        listing.readAhead();
+
+        return true;
+    }
+
+    /// `readAhead` asks the ring for the statuses of the batch's first
+    /// entries, one submission each, and waits for them. The entry names
+    /// live in this listing's buffer, which stays put until the next
+    /// batch, so the kernel reads the paths while the worker walks them.
+    /// Anything the ring can't do leaves the slots empty for the one-statx
+    /// path, and the batch loses nothing by it.
+    fn readAhead(listing: *Listing) void {
+        const ring = thread_ring orelse {
+            return;
+        };
+
+        var slot: usize = 0;
+        var offset: usize = 0;
+        var submitted: usize = 0;
+
+        while (offset < listing.size and slot < statuses_max) {
+            const entry: *align(1) const linux.dirent64 = @ptrCast(
+                &listing.buffer[offset],
+            );
+
+            const name_offset = offset + @offsetOf(linux.dirent64, "name");
+            const name_z: [*:0]const u8 = @ptrCast(&listing.buffer[name_offset]);
+
+            offset += entry.reclen;
+
+            const name = std.mem.span(name_z);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+                continue;
+            }
+
+            const sqe = ring.get_sqe() catch {
+                return;
+            };
+
+            // The slot rides in the completion's user data, so the answers
+            // find their places however the kernel orders them.
+            sqe.prep_statx(@intCast(listing.fd), name_z, entry_flags, status_mask, &listing.statuses[slot]);
+            sqe.user_data = slot;
+
+            slot += 1;
+            submitted += 1;
+
+            // A slice of this size keeps one wait short and the queue
+            // deeper than the kernel's own batching.
+            if (submitted == 64) {
+                if (!listing.awaitSlice(ring, submitted)) {
+                    return;
+                }
+
+                submitted = 0;
+            }
+        }
+
+        if (submitted != 0) {
+            _ = listing.awaitSlice(ring, submitted);
+        }
+    }
+
+    /// `awaitSlice` submits what was queued and waits for its answers,
+    /// then marks the slots that arrived whole.
+    fn awaitSlice(listing: *Listing, ring: *linux.IoUring, submitted: usize) bool {
+        _ = ring.submit_and_wait(@intCast(submitted)) catch {
+            return false;
+        };
+
+        var completions: [64]linux.io_uring_cqe = undefined;
+        var gathered: usize = 0;
+
+        while (gathered < submitted) {
+            const count = ring.copy_cqes(completions[0..], 0) catch {
+                return false;
+            };
+
+            if (count == 0) {
+                return false;
+            }
+
+            for (completions[0..count]) |*cqe| {
+                const slot: usize = @intCast(cqe.user_data);
+                if (slot < statuses_max and cqe.res >= 0) {
+                    listing.status_valid[slot] = true;
+                }
+
+                ring.cqe_seen(cqe);
+            }
+
+            gathered += count;
+        }
 
         return true;
     }
@@ -206,13 +357,25 @@ pub const Listing = struct {
                 continue;
             }
 
+            // The ring read this slot ahead; what it couldn't reads here,
+            // one statx, as every entry did before the ring existed.
             var status: linux.Statx = undefined;
-            const statx_rc = linux.statx(listing.fd, name_z, entry_flags, status_mask, &status);
+            const arrived = listing.slot < statuses_max and listing.status_valid[listing.slot];
 
-            return .{
-                .name = name,
-                .status = if (linux.errno(statx_rc) == .SUCCESS) .of(status) else null,
-            };
+            if (arrived) {
+                status = listing.statuses[listing.slot];
+            } else {
+                const statx_rc = linux.statx(listing.fd, name_z, entry_flags, status_mask, &status);
+                if (linux.errno(statx_rc) != .SUCCESS) {
+                    listing.slot += 1;
+
+                    return .{ .name = name, .status = null };
+                }
+            }
+
+            listing.slot += 1;
+
+            return .{ .name = name, .status = .of(status) };
         }
 
         return null;
@@ -346,8 +509,18 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
     }
 }
 
-pub fn removeFile(path: [*:0]const u8) void {
-    _ = linux.unlinkat(linux.AT.FDCWD, path, 0);
+/// `removeFile` unlinks the file or symbolic link at `path`, and tells
+/// whether that worked. A directory refuses here, as `unlink` does; see
+/// `removeFolder`.
+pub fn removeFile(path: [*:0]const u8) bool {
+    return linux.errno(linux.unlinkat(linux.AT.FDCWD, path, 0)) == .SUCCESS;
+}
+
+/// `removeFolder` removes the empty folder at `path`, and tells whether
+/// that worked. Only an empty folder goes: the caller walks the tree
+/// first, and refuses what it couldn't empty.
+pub fn removeFolder(path: [*:0]const u8) bool {
+    return linux.errno(linux.unlinkat(linux.AT.FDCWD, path, linux.AT.REMOVEDIR)) == .SUCCESS;
 }
 
 pub fn rename(from: [*:0]const u8, to: [*:0]const u8) error{RenameFailed}!void {

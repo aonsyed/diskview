@@ -13,8 +13,12 @@
 
 const std = @import("std");
 
-/// The release binary was 166 KiB (x86-64 Linux, Zig 0.16) when this limit was set.
-const release_size_max = 256 * 1024;
+/// The release binary was 166 KiB (x86-64 Linux, Zig 0.16) when this limit
+/// was set upstream, and grew with what the tool gained: 262 KiB on macOS
+/// with the removal flow, 366 KiB on Linux, where the io_uring reader and
+/// the wider standard library live. The limit stays so growth has to argue
+/// for itself; the platforms legitimately differ.
+const release_size_max = 512 * 1024;
 
 pub fn build(b: *std.Build) void {
     // `--release` would only pick a mode for the default build; the release
@@ -56,6 +60,27 @@ pub fn build(b: *std.Build) void {
     // ── Default Build ──
 
     b.installArtifact(addDiskview(b, page, .{ .target = target, .optimize = optimize }));
+
+    // ── Tests ──
+    //
+    // The removal tests move and delete real files, so `make test` runs
+    // this step inside a container, with a scratch root of its own; on a
+    // host the tests skip themselves unless told otherwise. See Makefile
+    // and the bottom of removal.zig.
+
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_module.addAnonymousImport("index.html.gz", .{ .root_source_file = page });
+
+    const tests = b.addTest(.{ .root_module = test_module });
+    const run_tests = b.addRunArtifact(tests);
+    run_tests.has_side_effects = true;
+
+    const test_step = b.step("test", "Run the tests (deletion tests need a scratch root)");
+    test_step.dependOn(&run_tests.step);
 
     // ── Release Build ──
     //
@@ -108,11 +133,22 @@ fn addDiskview(
 
     module.addAnonymousImport("index.html.gz", .{ .root_source_file = page });
 
-    return b.addExecutable(.{
+    const exe = b.addExecutable(.{
         .name = "diskview",
         .root_module = module,
         .use_llvm = options.use_llvm,
     });
+
+    // The Windows build links the DLLs its platform file declares: the
+    // sockets, the console handler and the randomness come from outside
+    // kernel32's always-linked surface.
+    if (options.target.result.os.tag == .windows) {
+        exe.root_module.linkSystemLibrary("ws2_32", .{});
+        exe.root_module.linkSystemLibrary("advapi32", .{});
+        exe.root_module.linkSystemLibrary("shell32", .{});
+    }
+
+    return exe;
 }
 
 /// `SizeCheck` fails the release build when the binary is larger than

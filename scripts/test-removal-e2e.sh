@@ -1,0 +1,165 @@
+#!/bin/sh
+# The removal flow, end to end, inside this container: start diskview on a
+# scratch root, refuse a tokenless request, trash a folder, refuse the
+# scanned root, delete another folder permanently, and check on the disk
+# what survived. Everything here happens inside the container; there is
+# nothing on any host for this to touch.
+
+set -eu
+
+root="/tmp/diskview-e2e"
+port="18093"
+bin="${DISKVIEW_TEST_BIN:-./zig-out/bin/diskview}"
+base="http://127.0.0.1:${port}"
+
+rm -rf "$root"
+mkdir -p "$root/victim/deep" "$root/keeper" "$root/doomed"
+echo data > "$root/victim/deep/file.bin"
+echo data > "$root/victim/other.bin"
+echo keep > "$root/keeper/keep.txt"
+echo gone > "$root/doomed/x.txt"
+
+# A shell in a container may have no HOME, and with no home there is no
+# trash: the guard refuses rather than guess. The test gives the server a
+# home of its own to trash into, before the server starts.
+export HOME=/tmp/diskview-e2e-home
+mkdir -p "$HOME"
+
+"$bin" --root "$root" --port "$port" > /tmp/diskview-e2e.log 2>&1 &
+server=$!
+trap 'kill "$server" 2>/dev/null || true' EXIT
+
+# ── Wait For The First Answer ──
+
+tries=0
+while : ; do
+    if curl -fsS "${base}/api/tree" -o /tmp/e2e-status.json 2>/dev/null; then
+        break
+    fi
+
+    tries=$((tries + 1))
+    if [ "$tries" -gt 100 ]; then
+        echo "e2e: the server did not start; log:" >&2
+        cat /tmp/diskview-e2e.log >&2
+        exit 1
+    fi
+
+    sleep 0.1
+done
+
+token=$(grep -o '"removal_token":"[0-9a-f]*"' /tmp/e2e-status.json | head -1 | cut -d'"' -f4)
+if [ -z "$token" ]; then
+    echo "e2e: no removal token in the status" >&2
+    exit 1
+fi
+
+# ── A Request Without The Token Refuses ──
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${base}/api/remove" \
+    -H 'content-type: application/json' \
+    -d '{"mode":"trash","paths":[]}')
+if [ "$code" != "403" ]; then
+    echo "e2e: a request without a token answered $code, not 403" >&2
+    exit 1
+fi
+
+# ── A Wrong Token Refuses ──
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${base}/api/remove" \
+    -H 'content-type: application/json' \
+    -H 'x-diskview-token: 00000000000000000000000000000000' \
+    -d '{"mode":"trash","paths":[]}')
+if [ "$code" != "403" ]; then
+    echo "e2e: a wrong token answered $code, not 403" >&2
+    exit 1
+fi
+
+# ── Trash The Victim ──
+
+curl -fsS -X POST "${base}/api/remove" \
+    -H 'content-type: application/json' \
+    -H "x-diskview-token: ${token}" \
+    -d "{\"mode\":\"trash\",\"paths\":[\"${root}/victim\"]}" > /dev/null
+
+# ── The Scanned Root And The Guarded Root Refuse ──
+
+curl -fsS -X POST "${base}/api/remove" \
+    -H 'content-type: application/json' \
+    -H "x-diskview-token: ${token}" \
+    -d "{\"mode\":\"permanent\",\"paths\":[\"${root}\"]}" > /dev/null
+
+# ── Delete The Doomed Folder Permanently ──
+
+curl -fsS -X POST "${base}/api/remove" \
+    -H 'content-type: application/json' \
+    -H "x-diskview-token: ${token}" \
+    -d "{\"mode\":\"permanent\",\"paths\":[\"${root}/doomed\"]}" > /dev/null
+
+# ── Wait For The Last Report, Then Check The Disk ──
+
+tries=0
+while : ; do
+    curl -fsS "${base}/api/tree" -o /tmp/e2e-status.json
+    entries=$(grep -o '"removal":{[^}]*"entries":\[.*' /tmp/e2e-status.json | head -1 || true)
+
+    # Three batches were sent; the report shows the latest one. The last
+    # batch has one entry (doomed); wait until a report with exactly that
+    # shape appears.
+    if echo "$entries" | grep -q "${root}/doomed"; then
+        break
+    fi
+
+    tries=$((tries + 1))
+    if [ "$tries" -gt 200 ]; then
+        echo "e2e: no removal report for the doomed folder; statuses:" >&2
+        cat /tmp/e2e-status.json >&2
+        exit 1
+    fi
+
+    sleep 0.1
+done
+
+if grep -q '"path":"'"${root}"'","ok":true' /tmp/e2e-status.json; then
+    echo "e2e: the scanned root was removed, and must not be" >&2
+    exit 1
+fi
+
+if [ -e "$root/doomed" ]; then
+    echo "e2e: the doomed folder survived a permanent deletion" >&2
+    exit 1
+fi
+
+if [ ! -e "$root/keeper/keep.txt" ]; then
+    echo "e2e: the keeper folder did not survive" >&2
+    exit 1
+fi
+
+if [ -e "$root/victim" ]; then
+    echo "e2e: the victim folder is still in place after trash" >&2
+    exit 1
+fi
+
+trash_home="${HOME}"
+found=0
+for candidate in \
+    "${trash_home}/.local/share/Trash/files/victim" \
+    "${trash_home}/.local/share/Trash/files/victim (2)" \
+    "${trash_home}/.local/share/Trash/files/victim (3)"
+do
+    if [ -e "$candidate" ]; then
+        found=1
+        break
+    fi
+done
+
+if [ "$found" != "1" ]; then
+    echo "e2e: the trashed folder is nowhere in the trash" >&2
+    exit 1
+fi
+
+if [ ! -e "${trash_home}/.local/share/Trash/info/"$(basename "$candidate")".trashinfo" ]; then
+    echo "e2e: the trashed folder has no .trashinfo record" >&2
+    exit 1
+fi
+
+echo "e2e: trash, refusal and permanent deletion all behaved"

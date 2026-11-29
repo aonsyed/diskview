@@ -61,7 +61,11 @@ pub fn init() void {
 
 /// `initScanThread` asks for the scheduling class of work someone waits
 /// for, which runs on performance cores rather than efficiency cores.
-pub fn initScanThread() void {
+pub fn initScanThread() void {}
+
+/// Windows and Linux free a scan thread's ring here; macOS keeps nothing
+/// of the kind.
+pub fn doneScanThread() void {
     _ = c.pthread_set_qos_class_self_np(.USER_INITIATED, 0);
 }
 
@@ -73,6 +77,14 @@ pub const Status = struct {
 
     /// The space the entry takes on disk, all its forks, as `du` counts it.
     bytes: u64,
+
+    /// The size `ls -l` shows: the data fork's length, without the space
+    /// tail blocks and sparse holes stand for.
+    size: u64,
+
+    /// The last write under this entry, in Unix seconds, as far back as
+    /// 2106 keeps in the tree's u32.
+    mtime: u32,
 
     links_count: u32,
     device: u64,
@@ -426,9 +438,10 @@ const attributes: AttrList = .{
         attr_cmn_name |
         attr_cmn_devid |
         attr_cmn_objtype |
+        attr_cmn_modtime |
         attr_cmn_fileid,
     .dirattr = attr_dir_mountstatus | attr_dir_allocsize,
-    .fileattr = attr_file_linkcount | attr_file_allocsize,
+    .fileattr = attr_file_linkcount | attr_file_allocsize | attr_file_datalength,
 };
 
 /// A listing also asks for the error of each entry, so one it can't read
@@ -494,6 +507,8 @@ fn parseRecord(bytes: []const u8, device: u64) error{Truncated}!Entry {
     var status: Status = .{
         .is_folder = false,
         .bytes = 0,
+        .size = 0,
+        .mtime = 0,
         .links_count = 1,
         .device = device,
         .inode = 0,
@@ -506,6 +521,17 @@ fn parseRecord(bytes: []const u8, device: u64) error{Truncated}!Entry {
 
     if (common & attr_cmn_objtype != 0) {
         status.is_folder = try record.take(u32) == vdir;
+    }
+
+    // A modification time is a `struct timespec` in the packed record:
+    // seconds and nanoseconds, each a full 8-byte word on this platform,
+    // however small the values. The seconds carry the age the page shows;
+    // the nanoseconds only make one same-second write newer than another,
+    // which no colour in the map can tell apart.
+    if (common & attr_cmn_modtime != 0) {
+        const seconds = try record.take(i64);
+        _ = try record.take(i64);
+        status.mtime = std.math.lossyCast(u32, seconds);
     }
 
     const has_inode = common & attr_cmn_fileid != 0;
@@ -535,6 +561,10 @@ fn parseRecord(bytes: []const u8, device: u64) error{Truncated}!Entry {
 
     if (file_attributes & attr_file_allocsize != 0) {
         status.bytes = try record.take(u64);
+    }
+
+    if (file_attributes & attr_file_datalength != 0) {
+        status.size = try record.take(u64);
     }
 
     // No entry has an empty name; the scan gives that to its small-files
@@ -573,6 +603,7 @@ const attr_bit_map_count = 5;
 const attr_cmn_name = 0x00000001;
 const attr_cmn_devid = 0x00000002;
 const attr_cmn_objtype = 0x00000008;
+const attr_cmn_modtime = 0x00000400;
 const attr_cmn_fileid = 0x02000000;
 const attr_cmn_error = 0x20000000;
 const attr_cmn_returned_attrs = 0x80000000;
@@ -585,6 +616,7 @@ const dir_mntstatus_trigger = 0x00000002;
 
 const attr_file_linkcount = 0x00000001;
 const attr_file_allocsize = 0x00000004;
+const attr_file_datalength = 0x00000200;
 
 const fsopt_nofollow = 0x00000001;
 
@@ -756,8 +788,18 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
     }
 }
 
-pub fn removeFile(path: [*:0]const u8) void {
-    _ = c.unlinkat(c.AT.FDCWD, path, 0);
+/// `removeFile` unlinks the file or symbolic link at `path`, and tells
+/// whether that worked. A directory refuses here, as `unlink` does; see
+/// `removeFolder`.
+pub fn removeFile(path: [*:0]const u8) bool {
+    return c.unlinkat(c.AT.FDCWD, path, 0) == 0;
+}
+
+/// `removeFolder` removes the empty folder at `path`, and tells whether
+/// that worked. Only an empty folder goes: the caller walks the tree
+/// first, and refuses what it couldn't empty.
+pub fn removeFolder(path: [*:0]const u8) bool {
+    return c.unlinkat(c.AT.FDCWD, path, c.AT.REMOVEDIR) == 0;
 }
 
 pub fn rename(from: [*:0]const u8, to: [*:0]const u8) error{RenameFailed}!void {

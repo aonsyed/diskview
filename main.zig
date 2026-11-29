@@ -64,8 +64,12 @@ const assert = std.debug.assert;
 const platform = switch (builtin.os.tag) {
     .linux => @import("platform/linux.zig"),
     .macos => @import("platform/macos.zig"),
-    else => @compileError("diskview runs on Linux and macOS"),
+    .windows => @import("platform/windows.zig"),
+    else => @compileError("diskview runs on Linux, macOS and Windows"),
 };
+
+/// `removal` guards and performs the removals the page asks for.
+const removal = @import("removal.zig");
 
 /// A stripped build, such as `zig build release`, has no names for a stack
 /// trace, so it also leaves out the fault handler, which would bring the
@@ -147,7 +151,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // SMP allocator keeps its state per thread.
     const gpa = std.heap.smp_allocator;
 
-    const home = init.environ.getPosix("HOME") orelse "/tmp";
+    const home = homeDirectory(init) orelse "/tmp";
     const snapshot_path = try snapshotPath(arena, home, root_path);
     const tree = try Tree.create(gpa, root_path, snapshot_path, options.workers_count);
 
@@ -164,6 +168,47 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     installExitHandlers();
 
+    // ── Removal ──
+
+    // The guard compares paths against the root, the home directory and
+    // the root's mount. A home that can't be resolved leaves the field
+    // null, and the rules that need it refuse: missing information fails
+    // closed.
+    const guard = try arena.create(removal.Guard);
+    guard.* = .{
+        .root_path = root_path,
+        .home_path = if (homeVariable(init)) |home_env|
+            platform.realPath(arena, home_env) catch null
+        else
+            null,
+        .mount = tree.mount,
+    };
+
+    // The removal token is born once per run, and the page that gets it
+    // sends it back with every removal request; see `Server.token`. The
+    // hex lands in memory that outlives `main`'s helpers, since servers
+    // copy the `Server` around as they answer.
+    var token: ?*const [Server.token_length]u8 = null;
+    var token_raw: [16]u8 = undefined;
+
+    if (options.read_only) {
+        printToStderr("diskview: read-only; removals are off\n", .{});
+    } else if (randomBytes(&token_raw)) {
+        const hex_characters = "0123456789abcdef";
+        const hex = try gpa.create([Server.token_length]u8);
+
+        for (token_raw, 0..) |byte, index| {
+            hex[index * 2] = hex_characters[byte >> 4];
+            hex[index * 2 + 1] = hex_characters[byte & 15];
+        }
+
+        token = hex;
+    } else {
+        // Without randomness there is no token worth having, so removal
+        // stays off rather than on with a guessable one.
+        printToStderr("diskview: can't read /dev/urandom; removals are off\n", .{});
+    }
+
     // The coordinator saves the snapshot recursively, one stack frame per
     // folder level, so it gets a deep stack.
     const coordinator = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, coordinate, .{tree});
@@ -175,9 +220,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         options.port,
     });
 
-    const server: Server = .{ .tree = tree, .allowed_hosts = options.allowed_hosts };
-    server.serve(socket);
-}
+    const server: Server = .{
+        .tree = tree,
+        .allowed_hosts = options.allowed_hosts,
+        .guard = guard,
+        .token = token,
+    };
+    server.serve(socket);}
 
 /// `exitWithError` reports why diskview can't start, on standard error, and
 /// exits with status 1.
@@ -281,9 +330,13 @@ const Options = struct {
     port: u16 = 8093,
     workers_count: usize,
     allowed_hosts: []const []const u8 = &.{},
+
+    /// `--read-only` keeps the removal endpoints off: the page can look,
+    /// never delete. Removal is on by default, guarded; see `removal.zig`.
+    read_only: bool = false,
 };
 
-const Flag = enum { root, port, threads, allow_host };
+const Flag = enum { root, port, threads, allow_host, read_only };
 
 /// `parseArgs` reads the command line into options. It prints the help and
 /// returns null when the line asks for help.
@@ -323,6 +376,12 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
         const flag = flagNamed(name) orelse
             exitWithUsageError("unknown flag '{s}'", .{name});
 
+        // A switch with no value: `--read-only` means what it says.
+        if (flag == .read_only) {
+            options.read_only = true;
+            continue;
+        }
+
         // Without "=", the value is the next argument.
         const text = inline_value orelse next: {
             index += 1;
@@ -354,6 +413,9 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
             },
 
             .allow_host => try allowed_hosts.append(arena, text),
+
+            // Taken above, before the value was read.
+            .read_only => {},
         }
     }
 
@@ -379,11 +441,66 @@ fn flagNamed(name: []const u8) ?Flag {
         return .allow_host;
     }
 
+    if (std.mem.eql(u8, name, "--read-only")) {
+        return .read_only;
+    }
+
     return null;
 }
 
 /// `exitWithUsageError` says what is wrong with the command line, on
 /// standard error, and exits with status 2.
+/// `randomBytes` fills `buffer` from the operating system's randomness.
+/// Both platforms diskview runs on keep `/dev/urandom`, and a session
+/// token needs only a few bytes of it.
+fn homeVariable(init: std.process.Init.Minimal) ?[:0]const u8 {
+    if (builtin.os.tag == .windows) {
+        return platform.variable("HOME") orelse platform.variable("USERPROFILE");
+    }
+
+    return init.environ.getPosix("HOME");
+}
+
+fn homeDirectory(init: std.process.Init.Minimal) ?[:0]const u8 {
+    if (builtin.os.tag == .windows) {
+        return platform.variable("USERPROFILE");
+    }
+
+    return homeVariable(init);
+}
+
+fn randomBytes(buffer: []u8) bool {
+    if (builtin.os.tag == .windows) {
+        return platform.randomBytes(buffer);
+    }
+
+    const fd = std.posix.openat(
+        std.posix.AT.FDCWD,
+        "/dev/urandom",
+        .{ .ACCMODE = .RDONLY, .NOCTTY = true },
+        0,
+    ) catch {
+        return false;
+    };
+    defer platform.close(fd);
+
+    var total: usize = 0;
+
+    while (total < buffer.len) {
+        const read = std.posix.read(fd, buffer[total..]) catch {
+            return false;
+        };
+
+        if (read == 0) {
+            return false;
+        }
+
+        total += read;
+    }
+
+    return true;
+}
+
 fn exitWithUsageError(comptime format: []const u8, args: anytype) noreturn {
     printToStderr("diskview: " ++ format ++ ".\nRun 'diskview --help' for usage.\n", args);
     std.process.exit(2);
@@ -428,6 +545,15 @@ const Node = struct {
     next_sibling: Atomic(?*Node) = .init(null),
     bytes: Atomic(u64) = .init(0),
 
+    /// What the page shows with the apparent-size switch on: the sizes the
+    /// entries' metadata carries, holes included, added like `bytes` is.
+    apparent: Atomic(u64) = .init(0),
+
+    /// The newest write at or below this node, in Unix seconds. Every
+    /// counted entry raises it as far as it goes, so it is the age the page
+    /// colours by while the scan runs, with no pass at the end.
+    mtime: Atomic(u32) = .init(0),
+
     /// The file names at or below this node. No filesystem holds anywhere
     /// near 4 billion, and the count stops there rather than wrapping.
     files_count: Atomic(u32) = .init(0),
@@ -451,7 +577,7 @@ const Node = struct {
     kind: Atomic(Kind),
 
     comptime {
-        assert(@sizeOf(Node) == 56);
+        assert(@sizeOf(Node) == 72);
     }
 
     /// `create` allocates a node with its name after it. A name is at most
@@ -597,7 +723,13 @@ const Tree = struct {
     /// HTTP thread counts requests.
     rescan_request: Atomic(?*RescanRequest) = .init(null),
 
-    rescan_requests_count: u64 = 0,
+    /// Counted from any thread that asks for a rescan; see `enqueueRescan`.
+    rescan_requests_count: Atomic(u64),
+
+    /// True while a removal batch is running. `handleRemoval` claims it
+    /// with a compare-and-swap, and the removal thread releases it; a
+    /// second request while one runs answers "busy" instead of waiting.
+    removal_active: Atomic(bool) = .init(false),
 
     // ── Coordinator State ──
     //
@@ -642,7 +774,7 @@ const Tree = struct {
             .root = undefined,
             .mount = .of(status),
             .status = .init(first_status),
-            .rescan_requests_count = started_us,
+            .rescan_requests_count = .init(started_us),
         };
 
         return tree;
@@ -677,6 +809,16 @@ const Tree = struct {
         };
         published.* = status;
         tree.status.store(published, .release);
+    }
+
+    /// `publishStatusWithRemoval` publishes the status with a finished
+    /// removal batch added to it, so the page that polled during the work
+    /// learns what became of its request.
+    fn publishStatusWithRemoval(tree: *Tree, report: *const RemovalReport) void {
+        var status = tree.status.load(.acquire).*;
+        status.removal = report;
+        status.rescans_taken = tree.rescan_requests_count.load(.monotonic);
+        tree.publishStatus(status);
     }
 
     /// `findByPath` walks an absolute path, with names as the page shows
@@ -775,7 +917,244 @@ const Status = struct {
     /// The number of the last rescan request the coordinator took; see
     /// `RescanRequest`.
     rescans_taken: u64 = 0,
+
+    /// What became of the last removal batch; see `RemovalReport`. It stays
+    /// until the next batch replaces it.
+    removal: ?*const RemovalReport = null,
 };
+
+/// One path of a removal batch, and what became of it.
+const RemovalEntry = struct {
+    path: [:0]const u8,
+    bytes: u64,
+    ok: bool,
+
+    /// Where trash put it, when `ok` and the mode was trash.
+    destination: ?[:0]const u8 = null,
+
+    /// Why it refused, when not `ok`.
+    refusal: ?removal.Refusal = null,
+};
+
+/// `RemovalReport` is what the page learns about one removal batch, after
+/// the removal thread finishes it. Like a scan report, it is allocated once
+/// and never freed: reports are small and the scan runs long.
+const RemovalReport = struct {
+    pub const Mode = enum(u8) { trash, permanent };
+
+    mode: Mode,
+    entries: []RemovalEntry,
+    request: u64,
+    elapsed_ms: u64,
+
+    /// The bytes the marks claimed; what trash actually returns comes only
+    /// when the trash is emptied, and the page says so.
+    claimed_bytes: u64,
+};
+
+/// A batch the HTTP thread received and a removal thread will carry out.
+const RemovalBatch = struct {
+    mode: RemovalReport.Mode,
+    paths: [][:0]u8,
+};
+
+fn parseMode(name: []const u8) ?RemovalReport.Mode {
+    if (std.mem.eql(u8, name, "trash")) {
+        return .trash;
+    }
+
+    if (std.mem.eql(u8, name, "permanent")) {
+        return .permanent;
+    }
+
+    return null;
+}
+
+/// `enqueueRescan` asks the coordinator to scan `path` again, the way the
+/// page's rescan does. It runs on any thread; the count is atomic so a
+/// removal thread and the HTTP thread can both ask.
+fn enqueueRescan(tree: *Tree, path: []const u8) !u64 {
+    const number = tree.rescan_requests_count.fetchAdd(1, .monotonic) + 1;
+
+    const rescan_request = try tree.gpa.create(RescanRequest);
+    rescan_request.* = .{
+        .number = number,
+        .path = try tree.gpa.dupeZ(u8, path),
+    };
+
+    if (tree.rescan_request.swap(rescan_request, .acq_rel)) |earlier| {
+        earlier.destroy(tree.gpa);
+    }
+
+    idle_wakeup.signal();
+
+    return number;
+}
+
+/// `subtreeHoldsMountPoint` tells whether a node or anything under it is a
+/// mount point, from what the tree saw. A removal refuses rather than
+/// reach into another filesystem.
+fn subtreeHoldsMountPoint(node: *Node) bool {
+    var iterator = node.children();
+
+    while (iterator.next()) |child| {
+        if (child.kind.load(.monotonic) == .mount_point) {
+            return true;
+        }
+
+        if (subtreeHoldsMountPoint(child)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/// `runRemovals` carries out one batch on its own thread: the HTTP thread
+/// goes on answering while files move, and the report lands in the status
+/// the page polls. Only one batch runs at a time; `handleRemoval` claimed
+/// `tree.removal_active` before spawning this, and it is released here.
+fn runRemovals(server: Server, batch: RemovalBatch) void {
+    const tree = server.tree;
+    const start = unixMicroseconds();
+
+    defer tree.removal_active.store(false, .release);
+
+    const entries = tree.gpa.alloc(RemovalEntry, batch.paths.len) catch {
+        return;
+    };
+
+    var claimed_bytes: u64 = 0;
+    var removed: std.ArrayList([]const u8) = .empty;
+
+    for (batch.paths, entries) |path, *entry| {
+        entry.* = .{ .path = path, .bytes = 0, .ok = false };
+
+        // The path resolves to a node whose own path matches; `findByPath`
+        // lands on the nearest existing folder when the end is gone, and
+        // the comparison below catches that as a refusal.
+        const node = tree.findByPath(path);
+
+        const resolved = tree.nodePath(tree.gpa, node) catch {
+            entry.refusal = .gone_from_disk;
+            continue;
+        };
+        if (!std.mem.eql(u8, resolved, path)) {
+            entry.refusal = .gone_from_disk;
+            continue;
+        }
+
+        const kind = node.kind.load(.monotonic);
+        const is_directory = kind == .directory;
+        const holds_mount = is_directory and subtreeHoldsMountPoint(node);
+
+        if (guardRefuses(server.guard, path, is_directory, holds_mount)) |refusal| {
+            entry.refusal = refusal;
+            continue;
+        }
+
+        var refusal: ?removal.Refusal = null;
+
+        switch (batch.mode) {
+            .trash => {
+                const destination = removal.moveToTrash(tree.gpa, server.guard, path, &refusal) catch {
+                    entry.refusal = refusal orelse .move_failed;
+                    continue;
+                };
+                entry.destination = destination;
+            },
+
+            .permanent => {
+                removal.deletePermanently(tree.gpa, server.guard, path, &refusal) catch {
+                    entry.refusal = refusal orelse .move_failed;
+                    continue;
+                };
+            },
+        }
+
+        entry.ok = true;
+        entry.bytes = node.bytes.load(.monotonic);
+        claimed_bytes += entry.bytes;
+        removed.append(tree.gpa, resolved) catch {};
+    }
+
+    const report = tree.gpa.create(RemovalReport) catch {
+        return;
+    };
+    report.* = .{
+        .mode = batch.mode,
+        .entries = entries,
+        .request = 0,
+        .elapsed_ms = @intCast(@divTrunc(unixMicroseconds() - start, 1000)),
+        .claimed_bytes = claimed_bytes,
+    };
+
+    tree.publishStatusWithRemoval(report);
+
+    // A rescan of the shallowest parent the removals share brings the tree
+    // back in line with the disk; removals in one batch usually share one.
+    var common_parent: ?[]const u8 = null;
+    for (removed.items) |path| {
+        const parent = parentPath(path) orelse continue;
+
+        common_parent = if (common_parent) |current|
+            commonAncestor(current, parent) orelse common_parent
+        else
+            parent;
+    }
+
+    if (common_parent) |path| {
+        _ = enqueueRescan(tree, path) catch {};
+    }
+}
+
+/// `guardRefuses` runs the guard rules for one path.
+fn guardRefuses(
+    guard: *const removal.Guard,
+    path: [:0]const u8,
+    is_directory: bool,
+    holds_mount: bool,
+) ?removal.Refusal {
+    return guard.check(path, is_directory, holds_mount) orelse
+        guard.checkOnDisk(path, null);
+}
+
+/// `parentPath` is the path without its last component, or null for `/`.
+fn parentPath(path: []const u8) ?[]const u8 {
+    const slash = std.mem.findScalarLast(u8, path, '/') orelse return null;
+
+    if (slash == 0) {
+        return null;
+    }
+
+    return path[0..slash];
+}
+
+/// `commonAncestor` is the longest path that is a component-boundary prefix
+/// of both, or null when they only share `/`.
+fn commonAncestor(first: []const u8, second: []const u8) ?[]const u8 {
+    var shared: usize = 0;
+    var best: ?usize = null;
+
+    const max = @min(first.len, second.len);
+
+    for (0..max) |index| {
+        if (first[index] != second[index]) {
+            break;
+        }
+
+        if (first[index] == '/') {
+            shared = index;
+            best = index;
+        }
+    }
+
+    if (best == null) {
+        return null;
+    }
+
+    return first[0..best.?];
+}
 
 /// A file, by its filesystem and inode number, whatever its names.
 const Inode = struct {
@@ -796,11 +1175,14 @@ const PartlyHiddenFile = struct {
     chosen_key: u64,
 };
 
-/// `TotalsChange` is a change to a node's totals. `bytes` wraps around, so
-/// adding `new -% old` subtracts when a total shrank; the counts are signed
-/// and stop at 0 and at `maxInt(u32)`.
+/// `TotalsChange` is a change to a node's totals. `bytes` and `apparent`
+/// wrap around, so adding `new -% old` subtracts when a total shrank; the
+/// counts are signed and stop at 0 and at `maxInt(u32)`. `mtime` only ever
+/// rises: every ancestor takes the newest write counted beneath it.
 const TotalsChange = struct {
     bytes: u64 = 0,
+    apparent: u64 = 0,
+    mtime: u32 = 0,
     files_count: i64 = 0,
     unreadable_count: i64 = 0,
 };
@@ -815,8 +1197,33 @@ fn addToTotals(start: ?*Node, change: TotalsChange) void {
             _ = current.bytes.fetchAdd(change.bytes, .monotonic);
         }
 
+        if (change.apparent != 0) {
+            _ = current.apparent.fetchAdd(change.apparent, .monotonic);
+        }
+
+        if (change.mtime != 0) {
+            fetchMaxU32(&current.mtime, change.mtime);
+        }
+
         addSaturating(&current.files_count, change.files_count);
         addSaturating(&current.unreadable_count, change.unreadable_count);
+    }
+}
+
+/// `fetchMaxU32` raises an atomic to at least `change`, however several
+/// workers race it.
+fn fetchMaxU32(counter: *Atomic(u32), change: u32) void {
+    var current = counter.load(.monotonic);
+
+    while (current < change) {
+        current = counter.cmpxchgWeak(
+            current,
+            change,
+            .monotonic,
+            .monotonic,
+        ) orelse {
+            return;
+        };
     }
 }
 
@@ -1060,6 +1467,25 @@ const Server = struct {
     /// Further host names to trust, for a proxy with a name of its own.
     allowed_hosts: []const []const u8,
 
+    /// The guard every removal passes, built once in `main`.
+    guard: *const removal.Guard,
+
+    /// The secret the page sends with every removal request, as a header.
+    /// It is born with this run and shown only to pages the host rules
+    /// trust; a request without it refuses, so a cross-site form, which
+    /// can't set custom headers, can't delete either. Null when removal is
+    /// off. It lives in memory `main` owns, because a server copy answers
+    /// requests long after the start.
+    token: ?*const [token_length]u8,
+
+    /// `token_length` is 32 hex characters: 128 bits, enough that guessing
+    /// is not a plan.
+    const token_length = 32;
+
+    /// `removalMaxBody` bounds the paths a removal request may carry: a
+    /// review list of thousands of entries fits far below this.
+    const removal_max_body = 4 << 20;
+
     /// `serve` answers requests on `socket`, from `listenLocal`, until
     /// diskview exits.
     fn serve(server: Server, socket: i32) void {
@@ -1173,10 +1599,10 @@ const Server = struct {
 
             // A poll that has the current version needs no folder.
             if (is_unchanged) {
-                try writeStatus(tree, out, status);
+                try writeStatus(tree, out, status, server.tokenHex());
                 try out.writeAll(",\"unchanged\":true}");
             } else {
-                try writeTreeResponse(tree, arena, out, status, tree.findByPath(path));
+                try writeTreeResponse(tree, arena, out, status, tree.findByPath(path), server.tokenHex());
             }
 
             return respond(&request, .ok, "application/json", body.written());
@@ -1195,26 +1621,19 @@ const Server = struct {
                 return respond(&request, .conflict, "text/plain", "not a folder\n");
             }
 
-            const rescan_request = try tree.gpa.create(RescanRequest);
-            tree.rescan_requests_count += 1;
-            rescan_request.* = .{
-                .number = tree.rescan_requests_count,
-                .path = try tree.gpa.dupeZ(u8, path),
-            };
-
-            if (tree.rescan_request.swap(rescan_request, .acq_rel)) |earlier| {
-                earlier.destroy(tree.gpa);
-            }
-
-            idle_wakeup.signal();
+            const number = try enqueueRescan(tree, path);
 
             // The page waits until the coordinator took this request, and
             // then shows the report that names it, if any.
-            try out.print("{{\"request\":{d},\"path\":", .{rescan_request.number});
+            try out.print("{{\"request\":{d},\"path\":", .{number});
             try writeJsonString(out, try tree.nodePath(arena, node));
             try out.writeByte('}');
 
             return respond(&request, .accepted, "application/json", body.written());
+        }
+
+        if (std.mem.eql(u8, route, "/api/remove") and request.head.method == .POST) {
+            return server.handleRemoval(arena, &request);
         }
 
         return respond(&request, .not_found, "text/plain", "not found\n");
@@ -1249,6 +1668,145 @@ const Server = struct {
         }
 
         return false;
+    }
+
+    /// `tokenHex` is this run's removal token as text, or null when
+    /// removal is off.
+    fn tokenHex(server: Server) ?[]const u8 {
+        const token = server.token orelse {
+            return null;
+        };
+
+        return token;
+    }
+
+    /// `handleRemoval` takes a review list and carries it out. The check
+    /// order matters: token first, then body, then the guards, which run
+    /// again on the removal thread just before anything moves.
+    fn handleRemoval(server: Server, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
+        const tree = server.tree;
+
+        if (server.token == null) {
+            return respond(request, .not_found, "text/plain", "not found\n");
+        }
+
+        // One batch at a time. A request that arrives while another runs
+        // answers busy rather than queueing: the page shows what happened
+        // and the user decides.
+        if (tree.removal_active.swap(true, .acquire)) {
+            return respond(request, .conflict, "text/plain", "a removal is already running\n");
+        }
+
+        // The token rides in a header, which a cross-site form cannot set
+        // and a plain link cannot forge; together with the origin check at
+        // the top of the routing, a website can only remove by guessing
+        // 128 bits.
+        const provided = requestHeader(request, "x-diskview-token") orelse {
+            tree.removal_active.store(false, .release);
+            return respond(request, .forbidden, "text/plain", "missing removal token\n");
+        };
+
+        if (provided.len != Server.token_length or
+            !std.crypto.timing_safe.eql(
+                [Server.token_length]u8,
+                provided[0..Server.token_length].*,
+                server.token.?.*,
+            ))
+        {
+            tree.removal_active.store(false, .release);
+            return respond(request, .forbidden, "text/plain", "wrong removal token\n");
+        }
+
+        var body_buffer: [16 * 1024]u8 = undefined;
+        const reader = request.readerExpectNone(&body_buffer);
+
+        // Whatever is left of the request, to a bound: a review list of
+        // thousands of paths fits far below it, and more than that is an
+        // attempt, not a request.
+        const body = reader.allocRemaining(arena, .limited(Server.removal_max_body)) catch |err| switch (err) {
+            error.StreamTooLong => {
+                tree.removal_active.store(false, .release);
+                return respond(request, .payload_too_large, "text/plain", "too many paths at once\n");
+            },
+            else => {
+                tree.removal_active.store(false, .release);
+                return respond(request, .bad_request, "text/plain", "unreadable body\n");
+            },
+        };
+
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch {
+            tree.removal_active.store(false, .release);
+            return respond(request, .bad_request, "text/plain", "the body is not JSON\n");
+        };
+
+        if (parsed != .object) {
+            tree.removal_active.store(false, .release);
+            return respond(request, .bad_request, "text/plain", "expected an object\n");
+        }
+
+        const mode_value = parsed.object.get("mode") orelse {
+            tree.removal_active.store(false, .release);
+            return respond(request, .bad_request, "text/plain", "mode is missing\n");
+        };
+
+        if (mode_value != .string) {
+            tree.removal_active.store(false, .release);
+            return respond(request, .bad_request, "text/plain", "mode is a string\n");
+        }
+
+        const mode = parseMode(mode_value.string) orelse {
+            tree.removal_active.store(false, .release);
+            return respond(request, .bad_request, "text/plain", "mode is trash or permanent\n");
+        };
+
+        const paths_value = parsed.object.get("paths") orelse {
+            tree.removal_active.store(false, .release);
+            return respond(request, .bad_request, "text/plain", "paths are missing\n");
+        };
+
+        if (paths_value != .array) {
+            tree.removal_active.store(false, .release);
+            return respond(request, .bad_request, "text/plain", "paths is an array\n");
+        }
+
+        // The paths outlive the request: the removal thread reads them
+        // after this connection is gone, and the report names them after
+        // that. They are small; like scan reports, they are never freed.
+        const paths = tree.gpa.alloc([:0]u8, paths_value.array.items.len) catch {
+            tree.removal_active.store(false, .release);
+            return respond(request, .internal_server_error, "text/plain", "out of memory\n");
+        };
+
+        var count: usize = 0;
+
+        for (paths_value.array.items) |item| {
+            if (item != .string) {
+                tree.removal_active.store(false, .release);
+                return respond(request, .bad_request, "text/plain", "paths are strings\n");
+            }
+
+            if (count == paths.len) {
+                break;
+            }
+
+            paths[count] = tree.gpa.dupeZ(u8, item.string) catch {
+                tree.removal_active.store(false, .release);
+                return respond(request, .internal_server_error, "text/plain", "out of memory\n");
+            };
+            count += 1;
+        }
+
+        const thread = std.Thread.spawn(
+            .{ .stack_size = 64 << 20 },
+            runRemovals,
+            .{ server, RemovalBatch{ .mode = mode, .paths = paths[0..count] } },
+        ) catch {
+            tree.removal_active.store(false, .release);
+            return respond(request, .internal_server_error, "text/plain", "can't start removal\n");
+        };
+        thread.detach();
+
+        return respond(request, .accepted, "application/json", "{\"accepted\":true}\n");
     }
 };
 
@@ -1477,8 +2035,9 @@ fn writeTreeResponse(
     out: *std.Io.Writer,
     status: *const Status,
     folder: *Node,
+    token: ?[]const u8,
 ) WriteError!void {
-    try writeStatus(tree, out, status);
+    try writeStatus(tree, out, status, token);
 
     // ── Ancestors ──
 
@@ -1526,11 +2085,28 @@ fn writeTreeResponse(
 
 /// `writeStatus` opens a response object with the status, the tree's
 /// total, and the disk's size.
-fn writeStatus(tree: *Tree, out: *std.Io.Writer, status: *const Status) std.Io.Writer.Error!void {
+fn writeStatus(
+    tree: *Tree,
+    out: *std.Io.Writer,
+    status: *const Status,
+    token: ?[]const u8,
+) std.Io.Writer.Error!void {
     try out.print(
         "{{\"version\":{d},\"threads\":{d},\"file_node_bytes_min\":{d},\"rescans_taken\":{d}",
         .{ status.version, tree.workers_count, file_node_bytes_min, status.rescans_taken },
     );
+
+    // The removal token rides with the status, which only pages the host
+    // rules trust can ask for. Removal requests have to send it back.
+    if (token) |hex| {
+        try out.writeAll(",\"removal_token\":");
+        try writeJsonString(out, hex);
+    }
+
+    // The tree's own root, so a page can widen the scan to the folder
+    // above it, which the rescan route answers with a widening scan.
+    try out.writeAll(",\"root_path\":");
+    try writeJsonString(out, tree.root_path);
     try out.print(",\"total\":{d}", .{tree.root.load(.acquire).bytes.load(.monotonic)});
 
     if (status.current) |report| {
@@ -1586,6 +2162,40 @@ fn writeStatus(tree: *Tree, out: *std.Io.Writer, status: *const Status) std.Io.W
             disk.available,
         });
     }
+
+    if (status.removal) |report| {
+        try out.print(",\"removal\":{{\"mode\":\"{s}\",\"elapsed_ms\":{d},\"claimed_bytes\":{d},\"entries\":[", .{
+            @tagName(report.mode),
+            report.elapsed_ms,
+            report.claimed_bytes,
+        });
+
+        for (report.entries, 0..) |entry, index| {
+            if (index > 0) {
+                try out.writeByte(',');
+            }
+
+            try out.writeAll("{\"path\":");
+            try writeJsonString(out, entry.path);
+
+            if (entry.ok) {
+                try out.print(",\"ok\":true,\"bytes\":{d}", .{entry.bytes});
+
+                if (entry.destination) |destination| {
+                    try out.writeAll(",\"destination\":");
+                    try writeJsonString(out, destination);
+                }
+            } else {
+                try out.writeAll(",\"ok\":false,\"refused\":");
+                const refusal = entry.refusal orelse removal.Refusal.gone_from_disk;
+                try writeJsonString(out, refusal.text());
+            }
+
+            try out.writeByte('}');
+        }
+
+        try out.writeAll("]}");
+    }
 }
 
 /// `TreeWriter` writes a folder and its contents, with what stays the same
@@ -1606,9 +2216,11 @@ const TreeWriter = struct {
     fn writeNode(writer: TreeWriter, node: *Node, level: usize) WriteError!void {
         const kind = node.kind.load(.monotonic);
         const bytes = node.bytes.load(.monotonic);
-        try writer.out.print("{{\"kind\":\"{t}\",\"bytes\":{d},\"files\":{d}", .{
+        try writer.out.print("{{\"kind\":\"{t}\",\"bytes\":{d},\"apparent\":{d},\"mtime\":{d},\"files\":{d}", .{
             kind,
             bytes,
+            node.apparent.load(.monotonic),
+            node.mtime.load(.monotonic),
             node.files_count.load(.monotonic),
         });
 
@@ -1769,7 +2381,11 @@ fn writeLargestResponse(
             try out.writeByte(',');
         }
 
-        try out.print("{{\"bytes\":{d},\"path\":", .{file.bytes.load(.monotonic)});
+        try out.print("{{\"bytes\":{d},\"apparent\":{d},\"mtime\":{d},\"path\":", .{
+            file.bytes.load(.monotonic),
+            file.apparent.load(.monotonic),
+            file.mtime.load(.monotonic),
+        });
         try writeJsonString(out, try tree.nodePath(arena, file));
         try out.writeByte('}');
     }
@@ -1872,7 +2488,7 @@ fn coordinate(tree: *Tree) void {
     // The full scan replaces the snapshot's tree, which the page shows
     // meanwhile, or without a snapshot, fills the empty root in place.
     const mode: ScanMode = if (tree.snapshot_taken != 0) .staged else .live;
-    const is_scanned = scanFolder(tree, tree.root.load(.acquire), tree.root_path, 0, mode);
+    const is_scanned = scanFolder(tree, tree.root.load(.acquire), tree.root_path, 0, mode, null);
     var unsaved_since_ms: ?u64 = if (is_scanned)
         monotonicMs()
     else
@@ -1965,7 +2581,106 @@ fn rescan(tree: *Tree, request: *RescanRequest) bool {
         return false;
     }
 
-    return scanFolder(tree, folder, path, request.number, .staged);
+    // A scan of an ancestor of the measured folder widens the scan: a new
+    // tree grows from the wider folder, and the folder the tree already
+    // holds is grafted into it, read for nothing. Grafting saves the
+    // second walk of everything already measured, which is most of a home
+    // directory when the view widens to the whole disk.
+    if (isProperAncestor(request.path, tree.root_path)) {
+        return scanWidening(tree, request.path, request.number);
+    }
+
+    return scanFolder(tree, folder, path, request.number, .staged, null);
+}
+
+/// `scanWidening` grows a fresh tree from `path`, an ancestor of what the
+/// tree measures, and grafts the measured tree into it when the walk
+/// reaches it. What lands replaces the tree as its root, and the tree's
+/// own root path widens with it. The measured tree stays what the page
+/// sees until the wider one is whole, and is retired then.
+fn scanWidening(tree: *Tree, path: []const u8, request: u64) bool {
+    const report = tree.gpa.create(ScanReport) catch {
+        return false;
+    };
+
+    const report_path = tree.gpa.dupe(u8, path) catch {
+        return false;
+    };
+
+    const memory = createScanMemory(tree, tree.workers_count) catch {
+        return false;
+    };
+
+    const start_path: [:0]const u8 = tree.gpa.dupeZ(u8, path) catch {
+        discardScanMemory(tree, memory);
+
+        return false;
+    };
+
+    const start = Node.create(&memory.arenas[0], .{
+        .parent = null,
+        .kind = .init(.directory),
+    }, path) catch {
+        discardScanMemory(tree, memory);
+
+        return false;
+    };
+    memory.root = start;
+
+    report.* = .{
+        .request = request,
+        .path = report_path,
+        .started_ms = monotonicMs(),
+        .bytes_before = 0,
+    };
+
+    var status = tree.status.load(.monotonic).*;
+    status.current = report;
+    status.is_scan_live = false;
+    tree.publishStatus(status);
+
+    tree.entries_scanned.store(0, .monotonic);
+
+    const is_complete = runScan(tree, start, null, start_path, memory, true, tree.root_path);
+
+    status = tree.status.load(.monotonic).*;
+    status.current = null;
+    status.is_scan_live = false;
+
+    if (!is_complete) {
+        discardScanMemory(tree, memory);
+        tree.publishStatus(status);
+
+        return false;
+    }
+
+    status.finished = report;
+    status.finished_full = report;
+    tree.publishStatus(status);
+
+    // The wider path is the tree's own from here on: the snapshot it
+    // saves, the disk the meter reads and the folder a new scan starts
+    // from all follow it.
+    const wider_path: [:0]const u8 = tree.gpa.dupeZ(u8, path) catch {
+        return true;
+    };
+    tree.root_path = wider_path;
+
+    publishReplacement(tree, tree.root.load(.acquire), start);
+
+    return true;
+}
+
+/// `isProperAncestor` tells whether `path` is above `child` in the tree of
+/// paths, and not the child itself: `/a` is a proper ancestor of `/a/b`,
+/// and of nothing else.
+fn isProperAncestor(path: []const u8, child: []const u8) bool {
+    if (path.len >= child.len) {
+        return false;
+    }
+
+    return std.mem.startsWith(u8, child, path) and
+        (path[path.len - 1] == '/' or child[path.len] == '/');
 }
 
 /// `isScannableFolder` tells whether `path` is a folder on the scanned mount.
@@ -1998,7 +2713,7 @@ const ScanMode = enum { live, staged };
 /// fails or is interrupted by an exit is discarded. A live scan fills
 /// `folder` in place, the empty root, and the page watches it grow; only
 /// the first scan without a snapshot is live.
-fn scanFolder(tree: *Tree, folder: *Node, path: [:0]const u8, request: u64, mode: ScanMode) bool {
+fn scanFolder(tree: *Tree, folder: *Node, path: [:0]const u8, request: u64, mode: ScanMode, graft_at: ?[:0]const u8) bool {
     // ── Prepare ──
 
     const report = tree.gpa.create(ScanReport) catch {
@@ -2037,7 +2752,7 @@ fn scanFolder(tree: *Tree, folder: *Node, path: [:0]const u8, request: u64, mode
 
     const memory = prepared.memory;
     const start = prepared.start;
-    const is_complete = runScan(tree, start, predecessor, path, memory, is_full);
+    const is_complete = runScan(tree, start, predecessor, path, memory, is_full, graft_at);
 
     // ── Put It In Place ──
 
@@ -2184,6 +2899,7 @@ fn runScan(
     path: [:0]const u8,
     memory: *ScanMemory,
     is_full: bool,
+    graft_at: ?[:0]const u8,
 ) bool {
     var scan: Scan = .{
         .tree = tree,
@@ -2191,6 +2907,7 @@ fn runScan(
         .start = start,
         .start_path = path,
         .is_full = is_full,
+        .graft_at = graft_at,
     };
     defer scan.deinit();
 
@@ -2251,6 +2968,14 @@ fn runScan(
 var exit_signal: Atomic(u32) = .init(0);
 
 fn installExitHandlers() void {
+    if (builtin.os.tag == .windows) {
+        // A console close or Ctrl-C arrives here, not as a signal; the
+        // handler records it the same way and the coordinator exits.
+        _ = set_console_ctrl_handler(onConsoleEvent, 1);
+
+        return;
+    }
+
     // Restarting interrupted system calls keeps a signal from failing the
     // request being read or written.
     const action: std.posix.Sigaction = .{
@@ -2260,6 +2985,26 @@ fn installExitHandlers() void {
     };
     std.posix.sigaction(.INT, &action, null);
     std.posix.sigaction(.TERM, &action, null);
+}
+
+const set_console_ctrl_handler: *const fn (
+    handler: *const fn (event: u32) callconv(.c) i32,
+    add: i32,
+) callconv(.c) i32 = @extern(*const fn (
+    handler: *const fn (event: u32) callconv(.c) i32,
+    add: i32,
+) callconv(.c) i32, .{ .name = "SetConsoleCtrlHandler", .library_name = "kernel32" });
+
+fn onConsoleEvent(event: u32) callconv(.c) i32 {
+    // Ctrl-C, console close, shutdown, logoff: all of them ask to stop.
+    _ = event;
+    if (exit_signal.swap(2, .acq_rel) != 0) {
+        platform.exit(130);
+    }
+
+    idle_wakeup.signal();
+
+    return 1;
 }
 
 fn onExitSignal(signal: std.posix.SIG) callconv(.c) void {
@@ -2300,6 +3045,13 @@ const Scan = struct {
     /// `linked_files`; see `LinkedFiles`.
     is_full: bool,
 
+    /// A widening scan grafts the tree it already has, rather than listing
+    /// it again: this is the measured folder's path, the tree's own root.
+    /// The scan of an ancestor reaches it exactly once, takes its totals
+    /// and its children as they are, and spends its time on what the
+    /// folder it just took in holds instead.
+    graft_at: ?[:0]const u8 = null,
+
     linked_files: LinkedFiles = .{},
 
     /// `scratch` allocates what lives only as long as the scan: the queue,
@@ -2318,6 +3070,7 @@ const Scan = struct {
 
     fn work(scan: *Scan, worker_index: usize) void {
         platform.initScanThread();
+        defer platform.doneScanThread();
 
         var worker: Worker = .{ .scan = scan, .arena = &scan.memory.arenas[worker_index] };
         defer worker.deinit();
@@ -2439,11 +3192,31 @@ const Worker = struct {
                 }
 
                 if (status.is_folder) {
-                    pending.bytes += worker.addSubfolder(folder, name, status.bytes);
+                    // The folder the tree already measured lands here as a
+                    // graft, with everything under it as it stood, and the
+                    // scan spends no reads on it.
+                    if (worker.scan.graft_at) |graft_at| {
+                        if (graftsHere(worker, path, name, graft_at)) {
+                            if (worker.graftSubtree(folder, name)) |grafted| {
+                                pending.bytes += grafted.bytes;
+                                pending.apparent += grafted.apparent;
+                                pending.mtime = @max(pending.mtime, grafted.mtime);
+                                pending.files_count += grafted.files_count;
+                                pending.unreadable_count += grafted.unreadable_count;
+                                pending.flush(tree, folder);
+                            }
+
+                            continue;
+                        }
+                    }
+
+                    pending.bytes += worker.addSubfolder(folder, name, status.bytes, status.size);
+                    pending.mtime = @max(pending.mtime, status.mtime);
                 } else {
                     // Every name of a file counts as a file.
                     const name_bytes = worker.nameBytes(status, path, name);
                     const bytes = name_bytes.share + name_bytes.hidden_shares;
+                    const apparent = name_bytes.apparent_share;
 
                     var node: ?*Node = null;
 
@@ -2462,6 +3235,8 @@ const Worker = struct {
 
                         if (small_files) |small_files_node| {
                             _ = small_files_node.bytes.fetchAdd(bytes, .monotonic);
+                            _ = small_files_node.apparent.fetchAdd(apparent, .monotonic);
+                            fetchMaxU32(&small_files_node.mtime, status.mtime);
 
                             addSaturating(&small_files_node.files_count, 1);
                         }
@@ -2469,7 +3244,16 @@ const Worker = struct {
                         node = small_files;
                     }
 
+                    if (node != small_files) {
+                        if (node) |file_node| {
+                            _ = file_node.apparent.fetchAdd(apparent, .monotonic);
+                            fetchMaxU32(&file_node.mtime, status.mtime);
+                        }
+                    }
+
                     pending.bytes += bytes;
+                    pending.apparent += apparent;
+                    pending.mtime = @max(pending.mtime, status.mtime);
                     pending.files_count += 1;
 
                     if (worker.scan.is_full and status.links_count > 1) {
@@ -2549,6 +3333,7 @@ const Worker = struct {
     /// everything.
     const NameBytes = struct {
         share: u64,
+        apparent_share: u64,
         hidden_shares: u64 = 0,
     };
 
@@ -2571,39 +3356,144 @@ const Worker = struct {
         name: []const u8,
     ) NameBytes {
         const bytes = status.bytes;
+        const apparent = status.size;
 
         if (status.links_count <= 1) {
-            return .{ .share = bytes };
+            return .{ .share = bytes, .apparent_share = apparent };
         }
 
         const even_share = bytes / status.links_count;
+        const even_apparent = apparent / status.links_count;
 
         if (worker.scan.is_full) {
-            return .{ .share = even_share };
+            return .{ .share = even_share, .apparent_share = even_apparent };
         }
 
         const file = worker.scan.tree.partly_hidden.get(.of(status)) orelse {
-            return .{ .share = even_share };
+            return .{ .share = even_share, .apparent_share = even_apparent };
         };
 
         if (nameKey(folder_path, name) != file.chosen_key) {
-            return .{ .share = even_share };
+            return .{ .share = even_share, .apparent_share = even_apparent };
         }
 
         const visible_count = status.links_count -| file.hidden_count;
 
-        return .{ .share = even_share, .hidden_shares = bytes -| even_share * visible_count };
+        return .{
+            .share = even_share,
+            .apparent_share = even_apparent,
+            .hidden_shares = bytes -| even_share * visible_count,
+        };
+    }
+
+    /// `graftsHere` tells whether the entry named `name` in the folder at
+    /// `folder_path` is the measured folder a widening scan grafts. The
+    /// lengths decide for almost every folder, which is the whole cost.
+    fn graftsHere(
+        worker: *Worker,
+        folder_path: []const u8,
+        name: []const u8,
+        graft_at: []const u8,
+    ) bool {
+        _ = worker;
+
+        if (graft_at.len != folder_path.len + 1 + name.len) {
+            return false;
+        }
+
+        if (!std.mem.eql(u8, folder_path, graft_at[0..folder_path.len])) {
+            return false;
+        }
+
+        if (graft_at[folder_path.len] != '/') {
+            return false;
+        }
+
+        return std.mem.eql(u8, name, graft_at[folder_path.len + 1 ..]);
+    }
+
+    /// What one graft adds to the folder and folders above it.
+    const Graft = struct {
+        bytes: u64,
+        apparent: u64,
+        mtime: u32,
+        files_count: u64,
+        unreadable_count: u64,
+    };
+
+    /// `graftSubtree` copies the tree's measured subtree under `parent`,
+    /// named `name`, with its totals as they stand. The old tree outlives
+    /// the copy: it is retired only when the whole replacement is
+    /// published, and scans run one at a time. Without memory for the
+    /// copy, the folder is listed the ordinary way instead.
+    fn graftSubtree(worker: *Worker, parent: *Node, name: []const u8) ?Graft {
+        const scan = worker.scan;
+        const old = scan.tree.root.load(.acquire);
+
+        const node = worker.copyInto(old, parent, name) orelse {
+            return null;
+        };
+
+        // The copy stands in the folder's list of children like a listed
+        // folder would; its totals go to the folders above with the flush
+        // that follows.
+        parent.linkChild(node);
+
+        return .{
+            .bytes = node.bytes.load(.monotonic),
+            .apparent = node.apparent.load(.monotonic),
+            .mtime = node.mtime.load(.monotonic),
+            .files_count = node.files_count.load(.monotonic),
+            .unreadable_count = node.unreadable_count.load(.monotonic),
+        };
+    }
+
+    /// `copyInto` makes a deep copy of `old` as a child of `parent`, named
+    /// `name`. The totals ride across whole; children land with the same
+    /// names, so the page can't tell a graft from a listing.
+    fn copyInto(worker: *Worker, old: *Node, parent: *Node, name: []const u8) ?*Node {
+        const node = Node.create(worker.arena, .{
+            .parent = parent,
+            .bytes = .init(old.bytes.load(.monotonic)),
+            .apparent = .init(old.apparent.load(.monotonic)),
+            .mtime = .init(old.mtime.load(.monotonic)),
+            .files_count = .init(old.files_count.load(.monotonic)),
+            .unreadable_count = .init(old.unreadable_count.load(.monotonic)),
+            .snapshot_bytes = old.snapshot_bytes,
+            .entries_count = old.entries_count,
+            .kind = .init(old.kind.load(.monotonic)),
+        }, name) catch {
+            return null;
+        };
+
+        var iterator = old.children();
+
+        while (iterator.next()) |child| {
+            const copy = worker.copyInto(child, node, child.name()) orelse {
+                // A child lost to memory leaves a hole; the folder keeps
+                // saying what it measured, which the page marks.
+                _ = node.unreadable_count.fetchAdd(1, .monotonic);
+                break;
+            };
+
+            node.linkChild(copy);
+        }
+
+        return node;
     }
 
     /// `addSubfolder` adds a folder found in `parent` for listing. It
     /// returns the bytes of the folder's own inode, which count toward the
-    /// folder and the folders above it.
-    fn addSubfolder(worker: *Worker, parent: *Node, name: []const u8, bytes: u64) u64 {
+    /// folder and the folders above it; the folder's apparent size rides
+    /// the same way.
+    fn addSubfolder(worker: *Worker, parent: *Node, name: []const u8, bytes: u64, apparent: u64) u64 {
         const scan = worker.scan;
 
         const child = worker.addChild(parent, name, .directory, bytes, 0) orelse {
             return 0;
         };
+
+        _ = child.node.apparent.fetchAdd(apparent, .monotonic);
 
         const item: WorkItem = .{ .folder = child.node, .predecessor = child.predecessor };
 
@@ -2760,17 +3650,25 @@ fn nameKey(folder_path: []const u8, name: []const u8) u64 {
 const PendingTotals = struct {
     entries_count: u64 = 0,
     bytes: u64 = 0,
+    apparent: u64 = 0,
+    mtime: u32 = 0,
     files_count: u64 = 0,
+    unreadable_count: u64 = 0,
 
     const flush_entries_count = 1024;
 
     fn flush(pending: *PendingTotals, tree: *Tree, folder: *Node) void {
         _ = tree.entries_scanned.fetchAdd(pending.entries_count, .monotonic);
 
-        if (pending.bytes != 0 or pending.files_count != 0) {
+        if (pending.bytes != 0 or pending.apparent != 0 or pending.mtime != 0 or
+            pending.files_count != 0 or pending.unreadable_count != 0)
+        {
             addToTotals(folder, .{
                 .bytes = pending.bytes,
+                .apparent = pending.apparent,
+                .mtime = pending.mtime,
                 .files_count = @intCast(pending.files_count),
+                .unreadable_count = @intCast(pending.unreadable_count),
             });
         }
 
@@ -2976,7 +3874,7 @@ const LinkedFiles = struct {
 // has its own snapshot under ~/.cache/diskview, named by a hash of the
 // root's path.
 
-const snapshot_magic = "diskview snapshot 5\n";
+const snapshot_magic = "diskview snapshot 6\n";
 
 fn snapshotPath(
     allocator: std.mem.Allocator,
@@ -3015,11 +3913,11 @@ fn saveSnapshot(tree: *Tree) !void {
     // rather than opened: `createFile` follows no link. Only its owner can
     // read it: a snapshot names the folders of everything the scan could
     // read.
-    platform.removeFile(tmp_path);
+    _ = platform.removeFile(tmp_path);
 
     const fd = try platform.createFile(tmp_path);
     defer platform.close(fd);
-    errdefer platform.removeFile(tmp_path);
+    errdefer _ = platform.removeFile(tmp_path);
 
     var buffer: [256 * 1024]u8 = undefined;
     var file_writer: FileWriter = .init(fd, &buffer);
@@ -3037,6 +3935,8 @@ fn saveSnapshot(tree: *Tree) !void {
 fn writeSnapshotNode(writer: *std.Io.Writer, node: *Node) std.Io.Writer.Error!void {
     try writer.writeInt(u8, @intFromEnum(node.kind.load(.monotonic)), .little);
     try writer.writeInt(u64, node.bytes.load(.monotonic), .little);
+    try writer.writeInt(u64, node.apparent.load(.monotonic), .little);
+    try writer.writeInt(u32, node.mtime.load(.monotonic), .little);
     try writer.writeInt(u64, node.files_count.load(.monotonic), .little);
     try writer.writeInt(u32, node.entries_count, .little);
     try writer.writeInt(u32, node.countChildren(), .little);
@@ -3099,6 +3999,8 @@ fn readSnapshotNode(
 
     const kind = try reader.takeEnum(Kind, .little);
     const bytes = try reader.takeInt(u64, .little);
+    const apparent = try reader.takeInt(u64, .little);
+    const mtime = try reader.takeInt(u32, .little);
     const files_count = std.math.lossyCast(u32, try reader.takeInt(u64, .little));
     const entries_count = try reader.takeInt(u32, .little);
     const children_count = try reader.takeInt(u32, .little);
@@ -3114,6 +4016,8 @@ fn readSnapshotNode(
     const node = try Node.create(&memory.arenas[0], .{
         .parent = parent,
         .bytes = .init(bytes),
+        .apparent = .init(apparent),
+        .mtime = .init(mtime),
         .files_count = .init(files_count),
         .snapshot_bytes = bytes,
         .entries_count = entries_count,

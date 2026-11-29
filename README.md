@@ -3,9 +3,80 @@
 A treemap UI for `du`, about 10x faster.
 
 diskview scans a disk on all cores and shows what is using the space in your
-browser. It is one small (~167 KiB) static binary for Linux and macOS.
+browser. It is one small (~262 KiB) static binary for Linux and macOS — and
+it can free the space it finds, with the same guard discipline as
+[disktree](https://github.com/tobi/disktree), whose removal design this fork
+follows.
 
 ![diskview showing /home/calvin](docs/screenshot.png)
+
+## Removal
+
+Find what is filling a disk, mark what should go, and remove it — with the
+volume's free space in view the whole time.
+
+- Press `x` (or Space) to mark or unmark what the pointer rests on, `m` to
+  review the list, then **Move to trash** — or **Delete permanently**, which
+  always asks first in the browser. Marking is a set in the page; nothing
+  happens until the review's commit, and the server checks every path again
+  on its side.
+- The guard rules follow disktree's `removal.rs`: only paths under the
+  scanned root can be removed; the scanned root, the filesystem root, your
+  home folder and everything holding it, system trees (`/usr`, `/nix/store`,
+  Homebrew, …), and anything a disk is mounted inside refuse. Symlinks are
+  unlinked, never followed; nothing is passed through a shell; missing
+  information refuses.
+- Trash by default: macOS moves to `~/.Trash`, Linux to the XDG trash with a
+  `.trashinfo` record. A trash on another volume refuses rather than copy.
+- Removal requests need a per-launch token the page gets with the status and
+  sends as a header, which a cross-site form cannot set — on top of the Host
+  and origin checks the server already made.
+- Start with `--read-only` to turn the removal endpoints off entirely.
+
+Colour in the map means a *kind* of data — code, agent scratch, toolchains,
+synced folders, git, media, documents, caches — and a diagonal hatch marks
+space that can plausibly be had back, independent of colour. The strip under
+the toolbar is the legend, and names the largest reclaimable folders in view.
+The classification runs in the page, on the names the tree already carries;
+its tables follow disktree's `classify.rs`.
+
+## Tests
+
+The removal tests delete real files, so they only run inside a container,
+never on the host: `make test` builds a small image (Debian plus Zig), runs
+the guard, trash and permanent-deletion unit tests with a scratch root, then
+drives the whole removal flow over HTTP — token refusals, a trash with its
+`.trashinfo` record, a scanned-root refusal, a permanent tree deletion — and
+checks on the disk what survived. Needs docker.
+
+## What the scanner does now
+
+Every node in the tree carries its **apparent size** (what `ls -l` shows)
+and its **newest write**, next to the disk usage `du` counts. The page
+switches what size means with `D`, and colours by the last write with `A` —
+this week, this month, this year, older — while area stays size. The scan
+snapshot carries both, and a folder's age is its newest write anywhere
+under it, kept as the scan runs rather than worked out afterwards.
+
+A scan **widens with what it has**: widening from `~` to `/` (or any
+ancestor — press `W`) grows a fresh tree for the wider folder and grafts
+the measured tree into it read for nothing, so the second walk costs only
+what the wider folder holds beyond it.
+
+On Linux, when the kernel offers a ring, a scan thread reads a folder's
+statuses with **io_uring** — one batched submission per slice of each
+directory's entries instead of a statx per entry — and falls back to the
+plain statx path whenever the ring isn't offered, with nothing lost.
+
+## Platforms
+
+Windows joins Linux and macOS: the scan walks with `GetFileInformationByHandleEx`,
+which hands each entry's name, file id, allocation, shown size and last
+write over in one call; trash is the Recycle Bin, through the shell, and
+junctions stay out of the scan like any other mount. The Windows build
+cross-compiles (`zig build -Dtarget=x86_64-windows`) and runs the same
+browser page. Still ahead: the NTFS master-file-table fast path an
+administrator's whole-drive scan can take, as WizTree does.
 
 ## Installation
 

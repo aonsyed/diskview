@@ -69,6 +69,12 @@
               display: grid; grid-template-rows: auto minmax(0, 1fr); }
   canvas { display: block; width: 100%; height: 100%; }
   .toolbar { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  .legend { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; padding: 4px 10px; border-bottom: 1px solid var(--line); font-size: 11px; color: var(--muted); }
+  .legend .chip { display: inline-flex; align-items: center; gap: 4px; }
+  .legend .dot { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  .legend .hatch { width: 14px; height: 9px; border-radius: 3px; display: inline-block;
+                   background: repeating-linear-gradient(45deg, #d97706 0 2px, transparent 2px 5px); }
+  .legend .worth { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .toolbar .hint { flex: 1; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .segmented { display: inline-flex; align-items: center; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
   .segmented button { border: 0; background: none; padding: 3px 11px; border-radius: 6px; cursor: pointer; color: var(--muted); font-weight: 550; }
@@ -117,6 +123,29 @@
   .toast { position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%) translateY(10px); background: var(--fg); color: var(--bg); padding: 8px 14px; border-radius: 8px; opacity: 0; transition: .18s; pointer-events: none; max-width: 80vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; z-index: 40; font-size: 12.5px; }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   .help { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; align-items: center; justify-content: center; z-index: 50; }
+  .review { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; align-items: center; justify-content: center; z-index: 60; }
+  .review .card { background: var(--surface); border-radius: 10px; box-shadow: var(--shadow); padding: 20px 22px; width: min(560px, 92vw); max-height: 80vh; display: flex; flex-direction: column; gap: 12px; }
+  .review h3 { margin: 0; font-size: 15px; }
+  .review .rows { overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; }
+  .review .row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 12px; }
+  .review .row:last-child { border-bottom: none; }
+  .review .row .where { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+  .review .row .size { color: var(--muted); white-space: nowrap; }
+  .review .row button { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 13px; padding: 0 2px; }
+  .review .row button:hover { color: var(--fg); }
+  .review .totals { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .review .totals strong { color: var(--fg); font-weight: 600; }
+  .review .actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .review .actions button { border: 1px solid var(--line-strong); background: var(--raised); color: var(--fg); border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+  .review .actions button:hover { border-color: var(--muted); }
+  .review .actions .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .review .actions .danger { background: #dc2626; border-color: #dc2626; color: #fff; }
+  .marks-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 56px; z-index: 40; display: none; align-items: center; gap: 10px;
+               background: var(--surface); border: 1px solid var(--line-strong); color: var(--fg); border-radius: 999px; padding: 7px 14px; box-shadow: var(--shadow); font-size: 12px; }
+  .marks-bar strong { font-weight: 600; }
+  .marks-bar button { border: 1px solid var(--line-strong); background: var(--raised); color: var(--fg); border-radius: 999px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .marks-bar button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .marks-bar button:hover { border-color: var(--muted); }
   .help .card { background: var(--surface); border-radius: 12px; padding: 18px 22px; box-shadow: var(--shadow); min-width: 340px; }
   .help h3 { margin: 0 0 10px; font-size: 14px; }
   .help .grid { display: grid; grid-template-columns: auto 1fr; gap: 9px 18px; align-items: center; font-size: 13.5px; }
@@ -167,7 +196,12 @@
         <span class="segment-label">Detail</span>
         <button data-detail="1" data-tip="Less detail (−)">1</button><button data-detail="2" data-tip="Detail 2">2</button><button data-detail="3" data-tip="More detail (+)">3</button>
       </div>
+      <div class="segmented" id="data-switch" role="group" aria-label="What size means">
+        <button data-data="usage" data-tip="Space taken on disk (D)">Disk</button><button data-data="apparent" data-tip="Size as ls shows it, holes included (D)">Apparent</button>
+      </div>
+      <button class="icon-button" id="age-switch" data-tip="Colour by the last write instead (A)">Age</button>
     </div>
+    <div class="legend" id="legend"></div>
     <canvas id="map" aria-label="Disk usage"></canvas>
   </div>
   <div class="panel">
@@ -192,6 +226,24 @@
 <div class="tip" id="tip"></div>
 <div class="menu" id="menu"></div>
 <div class="toast" id="toast"></div>
+<div class="marks-bar" id="marks-bar">
+  <span><strong id="marks-count">0</strong> marked · <strong id="marks-bytes">–</strong></span>
+  <button id="marks-review" class="primary">Review</button>
+  <button id="marks-clear">Clear</button>
+</div>
+<div class="review" id="review"><div class="card">
+  <h3>Review what is marked</h3>
+  <div class="rows" id="review-rows"></div>
+  <div class="totals">
+    <span id="review-total">–</span>
+    <span id="review-free">–</span>
+  </div>
+  <div class="actions">
+    <button id="review-cancel">Cancel</button>
+    <button id="review-trash" class="primary">Move to trash</button>
+    <button id="review-delete" class="danger">Delete permanently</button>
+  </div>
+</div></div>
 <div class="help" id="help"><div class="card">
   <h3>Keyboard</h3>
   <div class="grid">
@@ -199,8 +251,13 @@
     <span><kbd>Enter</kbd> <kbd>→</kbd> <kbd>L</kbd></span><span>Open the selected folder</span>
     <span><kbd>Backspace</kbd> <kbd>←</kbd> <kbd>H</kbd></span><span>Up one level</span>
     <span><kbd>C</kbd></span><span>Copy the selected item's absolute path</span>
+    <span><kbd>X</kbd></span><span>Mark or unmark for removal (Space works too)</span>
+    <span><kbd>M</kbd></span><span>Review what is marked, then trash or delete</span>
     <span><kbd>Shift C</kbd></span><span>Copy it shell-quoted</span>
     <span><kbd>R</kbd></span><span>Rescan the selected folder</span>
+    <span><kbd>D</kbd></span><span>Disk usage, or apparent size</span>
+    <span><kbd>A</kbd></span><span>Colour by the last write</span>
+    <span><kbd>W</kbd></span><span>Widen the scan to the folder above, keeping what is measured</span>
     <span><kbd>/</kbd></span><span>Filter by name</span>
     <span><kbd>F</kbd></span><span>Largest files below this folder</span>
     <span><kbd>G</kbd></span><span>Go to the top</span>
@@ -236,6 +293,184 @@
 const PALETTE = ['#4e79a7', '#f28e2b', '#e15759', '#76b7b2', '#59a14f', '#edc948', '#b07aa1', '#ff9da7', '#9c755f', '#86bcb6',
                  '#d37295', '#a0cbe8', '#ffbe7d', '#8cd17d', '#b6992d', '#499894'];
 
+// ─── Kinds Of Data ──────────────────────────────────────────────────────────
+//
+// Colour means a kind of data, and a hatch means space that can plausibly
+// be had back. The idea follows disktree's classify.rs (MIT,
+// github.com/tobi/disktree): a directory's own name announces its kind,
+// children inherit it, and an unknown top-level folder takes the kind of
+// what fills it. The classification runs here, in the page, on the names
+// the tree already carries — the server keeps none of it, so a cached
+// snapshot classifies exactly as fast as a fresh scan.
+
+const CATEGORY = {
+  code:    { label: 'Code',          color: '#4e79a7' },
+  agents:  { label: 'Agent scratch', color: '#f28e2b' },
+  tool:    { label: 'Toolchains',    color: '#76b7b2' },
+  synced:  { label: 'Synced',        color: '#59a14f' },
+  git:     { label: 'Git',           color: '#b07aa1' },
+  media:   { label: 'Media',         color: '#e15759' },
+  docs:    { label: 'Documents',     color: '#edc948' },
+  cache:   { label: 'Cache',         color: '#9c755f' },
+  other:   { label: 'Other',         color: '#a1a1aa' },
+};
+
+const CATEGORY_OF_NAME = {
+  'src': 'code', 'code': 'code', 'projects': 'code', 'repos': 'code', 'dev': 'code',
+  'work': 'code', 'workspace': 'code', 'workspaces': 'code', 'github.com': 'code',
+  'gitlab.com': 'code', 'sites': 'code', 'development': 'code',
+
+  '.codex': 'agents', '.claude': 'agents', '.cursor': 'agents', '.aider': 'agents',
+  '.gemini': 'agents', '.continue': 'agents', '.windsurf': 'agents', '.agents': 'agents',
+  '.openai': 'agents', 'tries': 'agents', 'worktrees': 'agents', 'experiments': 'agents',
+  'scratch': 'agents', 'playground': 'agents',
+
+  '.cargo': 'tool', '.rustup': 'tool', '.local': 'tool', '.npm': 'tool',
+  'pnpm': 'tool', '.bun': 'tool', '.deno': 'tool', 'go': 'tool', '.gradle': 'tool',
+  '.m2': 'tool', 'mise': 'tool', '.mise': 'tool', '.pyenv': 'tool', '.nvm': 'tool',
+  '.gem': 'tool', 'gem': 'tool', '.rbenv': 'tool', '.config': 'tool', '.vscode': 'tool',
+  '.zig': 'tool', '.conda': 'tool', 'anaconda3': 'tool', 'miniconda3': 'tool',
+  '.dotnet': 'tool', '.android': 'tool', '.sdkman': 'tool', '.volta': 'tool',
+  '.yarn': 'tool', '.java': 'tool', '.nuget': 'tool', 'xcode': 'tool', 'coresimulator': 'tool',
+
+  'sync': 'synced', 'dropbox': 'synced', 'nextcloud': 'synced',
+  'google drive': 'synced', 'onedrive': 'synced', 'pclouddrive': 'synced',
+  'mega': 'synced', '.stversions': 'synced', 'mobile documents': 'synced',
+  'cloudstorage': 'synced', 'iclouddrive': 'synced',
+
+  '.git': 'git',
+
+  'pictures': 'media', 'photos': 'media', 'music': 'media', 'videos': 'media',
+  'movies': 'media', 'steam': 'media', 'steamlibrary': 'media', 'steamapps': 'media',
+  'emulation': 'media', 'models': 'media', '.ollama': 'media', '.lmstudio': 'media',
+  'games': 'media', 'wineprefix': 'media',
+
+  'documents': 'docs', 'desktop': 'docs', 'downloads': 'docs', 'books': 'docs',
+  'notes': 'docs', 'obsidian': 'docs', 'public': 'docs', 'templates': 'docs',
+
+  '.cache': 'cache', 'cache': 'cache', 'caches': 'cache', '.ccache': 'cache',
+  '.sccache': 'cache', '_cacache': 'cache', '__pycache__': 'cache',
+  'node_modules': 'cache', 'trash': 'cache', '.trash': 'cache', 'tmp': 'cache',
+  '.tmp': 'cache', 'deriveddata': 'cache', 'temp': 'cache', '$recycle.bin': 'cache',
+};
+
+const RECLAIM_LABEL = {
+  regenerable: 'regenerable',
+  sync_history: 'sync history',
+  package_store: 'package store',
+  build_output: 'build output',
+  reinstallable: 'reinstallable',
+  trash: 'trash',
+  temporary: 'temporary',
+};
+
+const RECLAIM_OF_NAME = {
+  '.cache': 'regenerable', 'cache': 'regenerable', 'caches': 'regenerable',
+  '.ccache': 'regenerable', '.sccache': 'regenerable', '_cacache': 'regenerable',
+  'npm-cache': 'regenerable', 'ios devicesupport': 'regenerable',
+  '.stversions': 'sync_history',
+  '.pnpm-store': 'package_store', 'pnpm': 'package_store',
+  '__pycache__': 'build_output', '.pytest_cache': 'build_output',
+  '.mypy_cache': 'build_output', '.ruff_cache': 'build_output',
+  '.next': 'build_output', '.turbo': 'build_output', '.parcel-cache': 'build_output',
+  'deriveddata': 'build_output',
+  'target': 'build_output', 'node_modules': 'reinstallable',
+  'trash': 'trash', '.trash': 'trash', '$recycle.bin': 'trash',
+  'tmp': 'temporary', '.tmp': 'temporary', 'temp': 'temporary', 'logs': 'temporary',
+};
+
+const lowerName = name => name.toLowerCase();
+
+// `categoryOfName` is the kind a directory's name announces on its own. A
+// name like `OneDrive - Contoso` announces its kind before the dash.
+function categoryOfName(name) {
+  const lower = lowerName(name);
+  if (lower.startsWith('onedrive - ') || lower.startsWith('dropbox (')) return 'synced';
+  return CATEGORY_OF_NAME[lower] ?? null;
+}
+
+// `isGitStore` tells a version-control object store by its shape, whatever
+// it is called: `objects`, `refs` and `HEAD` together.
+function isGitStore(node) {
+  const names = new Set((node.children ?? []).map(child => child.name));
+  return names.has('objects') && names.has('refs') && names.has('HEAD');
+}
+
+// `classifyTree` assigns a kind, and a reason space could come back, to
+// every node the page has. Top-down: the node's own name wins, otherwise it
+// takes its parent's, and files always do. A top-level unknown folder takes
+// the kind of its largest recognisable child, three levels down.
+function classifyTree(root) {
+  const top = root.node;
+  top.kind_data = 'other';
+  top.reclaimable = null;
+
+  const children = top.children ?? [];
+  const names = new Set(children.map(child => child.name));
+
+  for (const child of children) {
+    let category = categoryOfName(child.name);
+    if (!category && child.kind === 'directory' && isGitStore(child)) category = 'git';
+    if (!category && child.kind === 'directory') category = dominantChildCategory(child) ?? 'other';
+
+    const reclaim = child.kind === 'directory' ? reclaimOf(child, names) : null;
+    classifyBelow(child, category, reclaim);
+  }
+}
+
+function classifyBelow(node, category, reclaim) {
+  node.kind_data = category;
+  node.reclaimable = reclaim;
+
+  const children = node.children ?? [];
+  const names = new Set(children.map(child => child.name));
+
+  for (const child of children) {
+    let childCategory = category;
+    let childReclaim = reclaim;
+
+    if (child.kind === 'directory') {
+      const own = categoryOfName(child.name) ?? (isGitStore(child) ? 'git' : null);
+      if (own) childCategory = own;
+      if (!childReclaim) childReclaim = reclaimOf(child, names);
+    }
+
+    classifyBelow(child, childCategory, childReclaim);
+  }
+}
+
+// `reclaimOf` is why a folder's space can plausibly be had back, from its
+// name and its siblings: too common a name alone would lie. `target` only
+// means build output beside a Cargo.toml, `node_modules` only beside a
+// package.json, `logs` only beside Application Support.
+function reclaimOf(node, siblingNames) {
+  const key = RECLAIM_OF_NAME[lowerName(node.name)];
+  if (!key) return null;
+
+  if (key === 'build_output' && node.name === 'target' && !siblingNames.has('Cargo.toml')) return null;
+  if (key === 'reinstallable' && !siblingNames.has('package.json')) return null;
+  if (key === 'temporary' && node.name === 'logs' && !siblingNames.has('Application Support')) return null;
+
+  return key;
+}
+
+// `dominantChildCategory` walks down the largest folders a few levels for
+// the first recognisable name: `~/world` is mostly `.git`.
+function dominantChildCategory(node) {
+  let current = node;
+  for (let level = 0; level < 3; level += 1) {
+    for (const child of current.children ?? []) {
+      if (child.kind !== 'directory') continue;
+      const own = categoryOfName(child.name) ?? (isGitStore(child) ? 'git' : null);
+      if (own) return own;
+    }
+    const next = (current.children ?? []).find(child => child.kind === 'directory');
+    if (!next) return null;
+    current = next;
+  }
+  return null;
+}
+
 const stored = key => { try { return localStorage.getItem(`diskview.${key}`); } catch { return null; } };
 const store = (key, value) => { try { localStorage.setItem(`diskview.${key}`, value); } catch {} };
 
@@ -252,6 +487,8 @@ const state = {
   // ── Choices ──
   view: stored('view') === 'icicle' ? 'icicle' : 'map',
   detail: clampDetail(Number(stored('detail')) || 2),
+  dataMode: stored('dataMode') === 'apparent' ? 'apparent' : 'usage',
+  ageMode: stored('ageMode') === 'on',
   selected: null,    // the selected item's path
   hovered: null,     // the path of the item under the pointer
   tab: 'contents',
@@ -270,6 +507,11 @@ const state = {
   largestLoading: null,
   rescan: null,      // { path, request } while a rescan this page asked for is pending
   rescanned: null,   // the report of the last one finished, with when its marks end
+
+  // ── Removal ──
+  marks: new Map(),  // path → { name, bytes, folder }: what is marked for removal
+  token: null,       // the server's removal token, from the status
+  removalSeen: null, // the signature of the removal report last shown, so it shows once
 
   // ── Drawing ──
   canvasSize: null,
@@ -305,6 +547,8 @@ async function load() {
 
   const { ancestors, path, node, unchanged, ...status } = answer;
   state.status = status;
+  if (status.removal_token) state.token = status.removal_token;
+  removalReport(status);
   forgetStaleAnswers();
   const hasEndedRescan = checkRescan(status);
 
@@ -471,12 +715,84 @@ function prefetch(path) {
 
 // `render` lays out the view for the current tree and redraws everything
 // that shows it.
+// `renderLegend` fills the strip under the toolbar: the kinds the view
+// holds, the hatch's meaning, and the largest marked-reclaimable folders in
+// view — worth a look, though only among what this page has loaded.
+function renderLegend() {
+  const legend = $('legend');
+  if (!legend || !state.tree) return;
+  legend.textContent = '';
+
+  // Age mode's legend is its colour scale, not the kinds.
+  if (state.ageMode) {
+    const ages = [
+      { label: 'this week', mtime: Math.floor(Date.now() / 1000) - 6 * 86400 },
+      { label: 'this month', mtime: Math.floor(Date.now() / 1000) - 29 * 86400 },
+      { label: 'this year', mtime: Math.floor(Date.now() / 1000) - 300 * 86400 },
+      { label: 'older', mtime: 0 },
+    ];
+    for (const entry of ages) {
+      const chip = element('span', 'chip');
+      const dot = element('span', 'dot');
+      dot.style.background = ageColor(entry.mtime);
+      chip.append(dot, document.createTextNode(entry.label));
+      legend.append(chip);
+    }
+
+    const worth = element('span', 'worth');
+    worth.textContent = 'Area is still size; colour is the last write';
+    legend.append(worth);
+    return;
+  }
+
+  const present = new Set();
+  const walk = node => {
+    if (node.kind_data) present.add(node.kind_data);
+    for (const child of node.children ?? []) walk(child);
+  };
+  walk(state.tree.node);
+
+  for (const key of Object.keys(CATEGORY)) {
+    if (!present.has(key) || key === 'other') continue;
+    const chip = element('span', 'chip');
+    const dot = element('span', 'dot');
+    dot.style.background = CATEGORY[key].color;
+    chip.append(dot, document.createTextNode(CATEGORY[key].label));
+    legend.append(chip);
+  }
+
+  const hatchSample = element('span', 'chip');
+  hatchSample.append(element('span', 'hatch'), document.createTextNode('can probably go'));
+  legend.append(hatchSample);
+
+  // Worth a look: the largest reclaimable folders in view, largest first.
+  const candidates = [];
+  const collect = (node, path) => {
+    if (node.reclaimable && node.kind === 'directory' && path !== state.tree.path) {
+      candidates.push({ path, bytes: node.bytes ?? 0, why: RECLAIM_LABEL[node.reclaimable] ?? node.reclaimable });
+    }
+    for (const child of node.children ?? []) collect(child, `${path}/${child.name}`);
+  };
+  collect(state.tree.node, state.tree.path);
+  candidates.sort((first, second) => second.bytes - first.bytes);
+
+  if (candidates.length) {
+    const worth = element('span', 'worth');
+    worth.textContent = 'Worth a look: ' + candidates.slice(0, 3).map(candidate =>
+      `${candidate.path.split('/').pop()} (${bytes(candidate.bytes)}, ${candidate.why})`).join(' · ');
+    worth.title = worth.textContent;
+    legend.append(worth);
+  }
+}
+
 function render() {
   if (!state.tree) return;
+  classifyTree(state.tree);
   state.items = viewItems();
   relayout();
   renderList();
   renderDetails();
+  renderLegend();
 }
 
 // `relayout` lays out and redraws the view alone, as a resize needs.
@@ -511,6 +827,7 @@ function readTheme() {
   theme = {
     fg: color('--fg'), line: color('--line'), hatch: color('--hatch'), accent: color('--accent'), shrink: color('--shrink'),
     mono: color('--mono'), smallFiles: hatchPattern(color('--hatch')), unreadable: hatchPattern(color('--danger-hatch')),
+    reclaim: hatchPattern('#d97706'),
   };
 }
 
@@ -531,6 +848,24 @@ function setView(view) {
   render();
 }
 
+// `setDataMode` switches what size means: disk usage, or the apparent size
+// the entries' metadata carries. `setAgeMode` switches what colour means:
+// kind of data, or the last write. Both redraw from scratch, since every
+// box's worked-out look is one of the things that changed.
+function setDataMode(mode) {
+  state.dataMode = mode;
+  store('dataMode', mode);
+  renderControls();
+  render();
+}
+
+function setAgeMode(on) {
+  state.ageMode = on;
+  store('ageMode', on ? 'on' : 'off');
+  renderControls();
+  render();
+}
+
 function setDetail(detail) {
   state.detail = clampDetail(detail);
   store('detail', String(state.detail));
@@ -543,6 +878,8 @@ function clampDetail(detail) { return Math.min(3, Math.max(1, detail)); }
 function renderControls() {
   for (const button of document.querySelectorAll('#view-switch button')) button.classList.toggle('active', button.dataset.view === state.view);
   for (const button of document.querySelectorAll('#detail-switch button')) button.classList.toggle('active', Number(button.dataset.detail) === state.detail);
+  for (const button of document.querySelectorAll('#data-switch button')) button.classList.toggle('active', button.dataset.data === state.dataMode);
+  if ($('age-switch')) $('age-switch').classList.toggle('active', state.ageMode);
 }
 
 // `renderHint` says how much the view shows and how much it merged.
@@ -566,21 +903,29 @@ function renderHint() {
 // a key no real path can be, as names contain neither "/" nor NUL, and
 // `itemPath` gives their folder's path to copy and show instead.
 
+// `itemValue` is what an item's area and its rows show: disk usage by
+// default, apparent size with the switch on.
+const itemValue = item => (state.dataMode === 'apparent' ? item.node?.apparent : item.node?.bytes) ?? item.node?.bytes ?? 0;
+
 function itemsOf(node, path) {
   const items = (node.children || []).map(child => child.kind === 'small_files'
-    ? { node: child, path: joinPath(path, '\0'), folder: path, value: child.bytes }
-    : { node: child, path: joinPath(path, child.name), value: child.bytes });
+    ? { node: child, path: joinPath(path, '\0'), folder: path, value: itemValue({ node: child }) }
+    : { node: child, path: joinPath(path, child.name), value: itemValue({ node: child }) });
   if (node.more && node.more.bytes > 0) items.push({ merged: true, count: node.more.count, value: node.more.bytes, path: null });
   return items;
 }
 
 const itemPath = item => item.folder ?? item.path;
 
-// `viewItems` gives the folder in view's items their colours, by rank, so
-// the map, the icicle and the list agree.
+// `viewItems` gives the folder in view's items their colours, by kind of
+// data rather than by rank, so the map, the icicle and the list agree.
+// Merged small items and the unknown keep a neutral shade.
 function viewItems() {
   const items = itemsOf(state.tree.node, state.tree.path);
-  items.forEach((item, rank) => { item.color = item.merged ? null : PALETTE[rank % PALETTE.length]; });
+  items.forEach(item => {
+    const category = item.node?.kind_data ?? 'other';
+    item.color = item.merged ? null : CATEGORY[category]?.color ?? CATEGORY.other.color;
+  });
   return items;
 }
 
@@ -795,6 +1140,15 @@ function draw(now) {
       context.globalAlpha = 0.35;
       context.fill();
     }
+    // A diagonal hatch marks space that can plausibly be had back — a
+    // cache, build output, sync history — independent of the kind's colour.
+    if (rect.item.node?.reclaimable && !rect.isView) {
+      context.fillStyle = theme.reclaim;
+      context.globalAlpha = 0.35;
+      roundRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1, rect.icicle ? 3 : rect.level === 0 ? 4 : 2);
+      context.fill();
+      context.globalAlpha = 1;
+    }
     context.fillStyle = look.textColor;
     for (const line of look.lines) {
       context.font = line.font;
@@ -808,6 +1162,17 @@ function draw(now) {
   if (state.rescan) drawMark(state.rescan.path, theme.accent, 0.5 + 0.5 * Math.sin(now / 180));
   const done = state.rescanned;
   if (done && now < done.flashUntil) drawMark(done.path, theme.shrink, (done.flashUntil - now) / FLASH_MS);
+
+  // Marked tiles wear the danger colour, lightly, with a strong outline;
+  // everything inside a marked folder goes with it.
+  for (const rect of state.rects) {
+    if (!state.marks.has(itemPath(rect.item))) continue;
+    context.fillStyle = MARK_COLOR;
+    context.globalAlpha = 0.18;
+    roundRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1, rect.icicle ? 3 : rect.level === 0 ? 4 : 2);
+    context.fill();
+    context.globalAlpha = 1;
+  }
 
   outline(state.hovered, 1.5, 'rgba(0,0,0,0.45)');
   outline(state.selected, 2.5, theme.fg);
@@ -828,10 +1193,32 @@ function fillFor(rect) {
   if (node.kind === 'small_files') return theme.smallFiles;
   if (node.kind === 'unreadable') return theme.unreadable;
 
+  // Age mode keeps the layout — area is still size — and colours by the
+  // last write instead: this week, this month, this year, older.
+  if (state.ageMode && node.mtime) {
+    return ageColor(node.mtime, rect.level);
+  }
+
   // Each level lightens its folder's colour; files are lighter still.
   const depth = rect.icicle ? rect.level - 1 : rect.level;
   const lightness = Math.min(0.72, depth * (rect.icicle ? 0.16 : 0.2)) + (node.kind === 'file' ? 0.22 : 0);
   return lightness > 0 ? shade(rect.color, Math.min(lightness, 0.85)) : rect.color;
+}
+
+// `ageColor` buckets an mtime into a colour, newer greener, older greyer.
+// A bucket per level of the year keeps the map readable; the exact day is
+// what the selection's details say.
+function ageColor(mtime, depth = 0) {
+  const age = Date.now() / 1000 - mtime;
+  const buckets = [
+    { max: 7 * 86400, color: '#59a14f' },
+    { max: 30 * 86400, color: '#76b7b2' },
+    { max: 365 * 86400, color: '#edc948' },
+    { max: Infinity, color: '#a1a1aa' },
+  ];
+  const bucket = buckets.find(candidate => age < candidate.max) ?? buckets[buckets.length - 1];
+  const lightness = Math.min(0.5, depth * 0.12);
+  return lightness > 0 ? shade(bucket.color, lightness) : bucket.color;
 }
 
 // `drawMark` highlights the box of the folder at `path` with a fill and a
@@ -1485,6 +1872,18 @@ function sizeRows(value) {
   return [['Size', bytes(value)], ['Here', percent(value, state.tree.node.bytes)], ['Of scanned', percent(value, state.status.total)]];
 }
 
+// `lastWrite` is a node's age, as the details say it: today, this week,
+// this month, this year, or its date once it is older than that.
+function lastWrite(mtime) {
+  if (!mtime) return '–';
+  const age = Date.now() / 1000 - mtime;
+  if (age < 86400) return 'today';
+  if (age < 7 * 86400) return 'this week';
+  if (age < 30 * 86400) return 'this month';
+  if (age < 365 * 86400) return 'this year';
+  return new Date(mtime * 1000).toLocaleDateString();
+}
+
 function kindName(kind) {
   const smallFilesKind = `Files under ${bytes(state.status.file_node_bytes_min)}, summed`;
   return { directory: 'Folder', file: 'File', small_files: smallFilesKind, unreadable: 'Folder, not readable', mount_point: 'Mount point, not scanned' }[kind];
@@ -1493,6 +1892,8 @@ function kindName(kind) {
 // `nodeTip` describes a folder or file for the tooltip.
 function nodeTip(item) {
   const node = item.node, rows = sizeRows(node.bytes);
+  if (node.apparent !== undefined && node.kind !== 'mount_point') rows.push(['Apparent', bytes(node.apparent)]);
+  if (node.mtime) rows.push(['Last write', lastWrite(node.mtime)]);
   if (node.files > 1) rows.push(['Files', node.files.toLocaleString()]);
   rows.push(['Kind', kindName(node.kind)]);
   if (node.change !== undefined) rows.push(['Since snapshot', change(node.change)]);
@@ -1572,6 +1973,16 @@ $('forward').addEventListener('click', () => history.forward());
 $('copy-here').addEventListener('click', () => { if (state.tree) copy(state.tree.path); });
 $('help-button').addEventListener('click', () => showHelp(true));
 $('help').addEventListener('click', () => showHelp(false));
+$('marks-review').addEventListener('click', openReview);
+$('marks-clear').addEventListener('click', clearMarks);
+$('review-cancel').addEventListener('click', closeReview);
+$('review').addEventListener('click', event => { if (event.target === $('review')) closeReview(); });
+$('review-trash').addEventListener('click', () => { closeReview(); submitRemoval('trash'); });
+$('review-delete').addEventListener('click', () => {
+  if (confirm('Delete permanently? The files do not go to the trash, and this cannot be undone. The server checks every path again first.')) {
+    submitRemoval('permanent');
+  }
+});
 $('sel-copy').addEventListener('click', () => copyPath(selectedItem()));
 $('sel-quoted').addEventListener('click', () => copyPath(selectedItem(), true));
 $('sel-open').addEventListener('click', () => navigate(selectedItem().path));
@@ -1581,6 +1992,8 @@ $('tab-largest').addEventListener('click', () => setTab('largest'));
 $('filter').addEventListener('input', event => { state.filter = event.target.value; renderList(); });
 for (const button of document.querySelectorAll('#view-switch button')) button.addEventListener('click', () => setView(button.dataset.view));
 for (const button of document.querySelectorAll('#detail-switch button')) button.addEventListener('click', () => setDetail(Number(button.dataset.detail)));
+for (const button of document.querySelectorAll('#data-switch button')) button.addEventListener('click', () => setDataMode(button.dataset.data));
+$('age-switch').addEventListener('click', () => setAgeMode(!state.ageMode));
 
 function setTab(tab) {
   state.tab = tab;
@@ -1596,9 +2009,179 @@ function clearFilter() {
 
 function showHelp(isShown) { $('help').style.display = isShown ? 'flex' : 'none'; }
 
+// ─── Marking And Removal ────────────────────────────────────────────────────
+//
+// Marking never touches the disk: it is a set of paths the page keeps, drawn
+// in the danger colour. Review shows the set with its sizes and the free
+// space it would return; committing sends the list to the server, which
+// re-checks every guard on its side before anything moves, and rescans
+// afterwards so the numbers on screen match the disk again.
+
+const MARK_COLOR = '#dc2626';
+
+// `itemByPath` finds the item a path names among the folder in view's
+// items, or null when the view shows something else.
+function itemByPath(path) {
+  if (state.tree && path === state.tree.path) return viewItem();
+  return state.items.find(item => itemPath(item) === path) ?? null;
+}
+
+// `markedTarget` is the item marking acts on: the one under the pointer if
+// there is one, else the selection.
+function markedTarget(fallbackItem) {
+  if (state.hovered) {
+    const hovered = itemByPath(state.hovered);
+    if (hovered && hovered.node) return hovered;
+  }
+  return fallbackItem && fallbackItem.node ? fallbackItem : null;
+}
+
+function toggleMark(item) {
+  const target = markedTarget(item);
+  if (!target || target.merged || !target.node) return;
+  // The folder in view is the scan's anchor; marking it would mark
+  // everything, and the server refuses it. The panel says what to do.
+  if (target.path === state.tree.path) { toast('The scanned folder itself can\'t be marked'); return; }
+
+  if (state.marks.has(target.path)) {
+    state.marks.delete(target.path);
+  } else {
+    state.marks.set(target.path, {
+      name: target.node.name ?? target.path,
+      bytes: target.node.bytes ?? 0,
+    });
+  }
+
+  renderMarksBar();
+  requestDraw();
+}
+
+function clearMarks() {
+  state.marks.clear();
+  renderMarksBar();
+  requestDraw();
+}
+
+function markedBytes() {
+  let total = 0;
+  for (const mark of state.marks.values()) total += mark.bytes;
+  return total;
+}
+
+function renderMarksBar() {
+  const bar = $('marks-bar');
+  if (!state.marks.size) { bar.style.display = 'none'; return; }
+  bar.style.display = 'flex';
+  $('marks-count').textContent = String(state.marks.size);
+  $('marks-bytes').textContent = bytes(markedBytes());
+}
+
+// `openReview` fills the review card with what is marked and shows it.
+function openReview() {
+  if (!state.marks.size) return;
+  const rows = $('review-rows');
+  rows.textContent = '';
+
+  for (const [path, mark] of state.marks) {
+    const row = element('div', 'row');
+    const where = element('span', 'where', path);
+    where.title = path;
+    const size = element('span', 'size', bytes(mark.bytes));
+    const unmark = element('button', '', '✕');
+    unmark.title = 'Unmark';
+    unmark.addEventListener('click', () => { state.marks.delete(path); openReview(); renderMarksBar(); requestDraw(); });
+    row.append(where, size, unmark);
+    rows.append(row);
+  }
+
+  const free = state.status?.disk?.free ?? null;
+  const claimed = markedBytes();
+  $('review-total').innerHTML =
+    `<strong>${state.marks.size}</strong> marked · <strong>${bytes(claimed)}</strong>` +
+    (free !== null ? ` · would return about <strong>${bytes(Math.min(claimed, free))}</strong> of free space` : '');
+  $('review-free').textContent = free !== null
+    ? `Free on disk now: ${bytes(free)}`
+    : '';
+
+  $('review').style.display = 'flex';
+}
+
+function closeReview() { $('review').style.display = 'none'; }
+
+// `submitRemoval` sends the marked list to the server, which checks its own
+// guards again: the page's list is a request, never an instruction the
+// server trusts.
+async function submitRemoval(mode) {
+  if (!state.marks.size || !state.token) return;
+
+  const paths = [...state.marks.keys()];
+  let response;
+  try {
+    response = await fetch('/api/remove', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-diskview-token': state.token },
+      body: JSON.stringify({ mode, paths }),
+    });
+  } catch {
+    toast('The server didn\'t answer; nothing was removed');
+    return;
+  }
+
+  if (response.status === 409) { toast('A removal is already running'); return; }
+  if (response.status === 403) { toast('This diskview session doesn\'t allow removals'); return; }
+  if (!response.ok) { toast(`The server refused the removal (${response.status})`); return; }
+
+  closeReview();
+  // Marks stay drawn until the report says what became of each; the poll
+  // brings it, and `removalReport` clears the ones that went.
+  toast(mode === 'trash' ? 'Moving to trash…' : 'Deleting…');
+  schedule(200);
+}
+
+// `widenScan` asks for a scan of the folder above the tree's own root.
+// The server grows a wider tree and grafts the measured one into it, so
+// what is already measured costs no reads; the page keeps the old view
+// until the wider one lands, as with a rescan.
+function widenScan() {
+  const root = state.status?.root_path;
+  if (!root || root === '/') { toast('Already scanning the whole disk'); return; }
+
+  const cut = root.replace\/+$/, '').lastIndexOf('/');
+  if (cut <= 0) { toast('Already scanning the whole disk'); return; }
+
+  rescan(root.slice(0, cut));
+}
+
+// `removalReport` shows a finished batch once and clears the marks that
+// went. Reports ride every status; the signature keeps it to one toast.
+function removalReport(status) {
+  const report = status.removal;
+  if (!report) return;
+
+  const signature = `${report.mode}:${report.elapsed_ms}:${report.entries.length}`;
+  if (signature === state.removalSeen) return;
+  state.removalSeen = signature;
+
+  const gone = report.entries.filter(entry => entry.ok);
+  const refused = report.entries.filter(entry => !entry.ok);
+
+  for (const entry of gone) state.marks.delete(entry.path);
+  renderMarksBar();
+  requestDraw();
+
+  const what = report.mode === 'trash' ? 'Trashed' : 'Deleted';
+  const removed = report.entries.filter(e => e.ok).reduce((sum, e) => sum + (e.bytes ?? 0), 0);
+  if (refused.length) {
+    toast(`${what} ${gone.length}, refused ${refused.length}: ${refused[0].refused}`);
+  } else {
+    toast(`${what} ${gone.length} (${bytes(removed)})`);
+  }
+}
+
 window.addEventListener('keydown', event => {
   const isTyping = event.target === $('filter');
   if (event.key === 'Escape') {
+    closeReview();
     closeMenu();
     showHelp(false);
     if (state.filter || isTyping) { clearFilter(); $('filter').blur(); renderList(); }
@@ -1623,6 +2206,11 @@ window.addEventListener('keydown', event => {
     case 'c': copyPath(item); break;
     case 'C': copyPath(item, true); break;
     case 'r': if (isFolder(item.node)) rescan(item.path); break;
+    case 'x': case ' ': event.preventDefault(); toggleMark(item); break;
+    case 'm': if (state.marks.size) openReview(); break;
+    case 'd': setDataMode(state.dataMode === 'usage' ? 'apparent' : 'usage'); break;
+    case 'a': setAgeMode(!state.ageMode); break;
+    case 'w': widenScan(); break;
     case '/': event.preventDefault(); $('filter').focus(); break;
     case 'f': setTab(state.tab === 'largest' ? 'contents' : 'largest'); break;
     case 'g': goUpTo(state.tree.ancestors.length ? state.tree.ancestors[0].path : state.tree.path); break;
