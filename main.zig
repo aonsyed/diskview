@@ -293,6 +293,8 @@ const help_text = std.fmt.comptimePrint(
     \\  --root <path>         Directory to scan. Default: {s}
     \\  -p, --port <port>     Port to listen on, on 127.0.0.1. Default: 8093
     \\  --threads <n>         Scanner threads. Default: {s}
+    \\  --read-only           Disable removal: the page can look, never
+    \\                        delete.
     \\  --allow-host <name>   Also accept requests for this host name (see
     \\                        Remote access). Repeatable.
     \\  -h, --help            Show this help.
