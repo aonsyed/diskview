@@ -118,6 +118,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     platform.init();
 
+    // The Linux platform learns about `--io-uring` before any thread that
+    // would build a ring exists.
+    platform.ring_requested = options.io_uring;
+
     // ── Check The Root And The Port ──
 
     // The root's real path starts every path the page sees and names the
@@ -132,10 +136,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
         exitWithError("can't scan {s}: it isn't a folder", .{root_path});
     }
 
-    // `--runonce` answers on stdout and exits: no port, no snapshot, no
-    // server, no removal. The whole rest of `main` is the UI's.
+    // ── Headless ──
+
+    const home = homeDirectory(init) orelse "/tmp";
+    const snapshot_path = try snapshotPath(arena, home, root_path);
+
+    // `--runonce` answers on stdout and exits: no port, no server, no
+    // removal. With `=cache` it answers from the last scan's snapshot
+    // when one exists, and a fresh scan saves its snapshot for the next.
     if (options.runonce) {
-        try runOnce(arena, root_path, options);
+        try runOnce(arena, root_path, snapshot_path, options);
 
         return;
     }
@@ -159,8 +169,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // SMP allocator keeps its state per thread.
     const gpa = std.heap.smp_allocator;
 
-    const home = homeDirectory(init) orelse "/tmp";
-    const snapshot_path = try snapshotPath(arena, home, root_path);
     const tree = try Tree.create(gpa, root_path, snapshot_path, options.workers_count);
 
     // The last run's snapshot is shown until the first scan completes;
@@ -303,8 +311,9 @@ const help_text = std.fmt.comptimePrint(
     \\  --threads <n>         Scanner threads. Default: {s}
     \\  --read-only           Disable removal: the page can look, never
     \\                        delete.
-    \\  --runonce[=json]      Scan once, print a ranked summary to stdout
-    \\                        (=json for a JSON document), and exit. No
+    \\  --runonce[=json|cache] Scan once, print a ranked summary to stdout
+    \\                        (=json for a JSON document, =cache to answer
+    \\                        from the last scan's snapshot), and exit. No
     \\                        server, no port. --noui is the same thing.
     \\  --allow-host <name>   Also accept requests for this host name (see
     \\                        Remote access). Repeatable.
@@ -348,15 +357,25 @@ const Options = struct {
     /// never delete. Removal is on by default, guarded; see `removal.zig`.
     read_only: bool = false,
 
+    /// `--io-uring` asks the Linux scan threads to build an io_uring ring
+    /// and read folder statuses in batches. Off by default: on a real
+    /// ring the batched read waits forever for completions that never
+    /// arrive, which reads as a hung scan. On, it has been measured no
+    /// faster than the plain path on this fixture set.
+    io_uring: bool = false,
+
     /// `--runonce` scans once, writes a ranked summary to stdout, and
     /// exits without serving. `--runonce=json` writes the same scan as
-    /// one JSON document instead. `--noui` is an alias. No server starts,
-    /// and nothing is ever removed.
+    /// one JSON document instead. `--runonce=cache` answers from the
+    /// snapshot of the last scan when there is one, and saves this
+    /// scan's. `--noui` is an alias. No server starts, and nothing is
+    /// ever removed.
     runonce: bool = false,
     runonce_json: bool = false,
+    runonce_cache: bool = false,
 };
 
-const Flag = enum { root, port, threads, allow_host, read_only, runonce };
+const Flag = enum { root, port, threads, allow_host, read_only, runonce, io_uring };
 
 /// `parseArgs` reads the command line into options. It prints the help and
 /// returns null when the line asks for help.
@@ -404,15 +423,22 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
             continue;
         }
 
+        if (flag == .io_uring) {
+            options.io_uring = true;
+            continue;
+        }
+
         if (flag == .runonce) {
             options.runonce = true;
 
             if (inline_value) |format| {
-                if (!std.mem.eql(u8, format, "json")) {
-                    exitWithUsageError("--runonce takes no value, or =json, not '{s}'", .{format});
+                if (std.mem.eql(u8, format, "json")) {
+                    options.runonce_json = true;
+                } else if (std.mem.eql(u8, format, "cache")) {
+                    options.runonce_cache = true;
+                } else {
+                    exitWithUsageError("--runonce takes no value, or =json or =cache, not '{s}'", .{format});
                 }
-
-                options.runonce_json = true;
             }
 
             continue;
@@ -451,7 +477,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
             .allow_host => try allowed_hosts.append(arena, text),
 
             // Taken above, before the value was read.
-            .read_only, .runonce => {},
+            .read_only, .runonce, .io_uring => {},
         }
     }
 
@@ -483,6 +509,10 @@ fn flagNamed(name: []const u8) ?Flag {
 
     if (std.mem.eql(u8, name, "--runonce") or std.mem.eql(u8, name, "--noui")) {
         return .runonce;
+    }
+
+    if (std.mem.eql(u8, name, "--io-uring")) {
+        return .io_uring;
     }
 
     return null;
@@ -3209,20 +3239,41 @@ fn onExitSignal(signal: std.posix.SIG) callconv(.c) void {
 // uses, with a terminal for a front end.
 
 /// `runOnce` scans `root_path` synchronously and prints what it found.
-fn runOnce(arena: std.mem.Allocator, root_path: [:0]const u8, options: Options) !void {
+/// With the cache asked for, the snapshot of the last scan answers
+/// instead — nothing in the answer names the snapshot, so a script gets
+/// the same shape either way — and a fresh scan saves one for the next.
+fn runOnce(arena: std.mem.Allocator, root_path: [:0]const u8, snapshot_path: [:0]const u8, options: Options) !void {
     installExitHandlers();
 
     const started_ms = monotonicMs();
 
     const gpa = std.heap.smp_allocator;
-    const tree = try Tree.create(gpa, root_path, root_path, options.workers_count);
-    try tree.createEmptyRoot();
+    const tree = try Tree.create(gpa, root_path, snapshot_path, options.workers_count);
 
-    const memory = tree.memories.items[0];
-    const is_complete = runScan(tree, memory.root, null, root_path, memory, true, null);
+    var cached = false;
 
-    if (!is_complete) {
-        exitWithError("the scan was interrupted", .{});
+    if (options.runonce_cache) {
+        if (loadSnapshot(tree)) {
+            cached = true;
+        } else |_| {
+            // No snapshot, or one this build can't read: a fresh scan is
+            // the answer either way.
+        }
+    }
+
+    if (!cached) {
+        try tree.createEmptyRoot();
+
+        const memory = tree.memories.items[0];
+        const is_complete = runScan(tree, memory.root, null, root_path, memory, true, null);
+
+        if (!is_complete) {
+            exitWithError("the scan was interrupted", .{});
+        }
+
+        // A fresh scan saves its snapshot, so the next cached run of the
+        // same folder starts where this one ended.
+        saveSnapshot(tree) catch {};
     }
 
     const elapsed_ms = monotonicMs() - started_ms;
@@ -3231,9 +3282,9 @@ fn runOnce(arena: std.mem.Allocator, root_path: [:0]const u8, options: Options) 
     const out = &body.writer;
 
     if (options.runonce_json) {
-        try writeHeadlessJson(out, tree, arena, root_path, elapsed_ms, options.workers_count);
+        try writeHeadlessJson(out, tree, arena, root_path, elapsed_ms, options.workers_count, cached);
     } else {
-        try writeHeadlessSummary(out, tree, arena, root_path, elapsed_ms, options.workers_count);
+        try writeHeadlessSummary(out, tree, arena, root_path, elapsed_ms, options.workers_count, cached);
     }
 
     try writeAll(1, body.written());
@@ -3264,6 +3315,7 @@ fn writeHeadlessSummary(
     root_path: []const u8,
     elapsed_ms: u64,
     workers: usize,
+    cached: bool,
 ) !void {
     const root = tree.root.load(.acquire);
 
@@ -3286,12 +3338,18 @@ fn writeHeadlessSummary(
 
     try out.print("{s}: ", .{root_path});
     try humanSize(out, root.bytes.load(.monotonic));
-    try out.print(" in {d} files ({d} entries, {d} ms, {d} threads)\n\n", .{
+    try out.print(" in {d} files ({d} entries, {d} ms, {d} threads", .{
         root.files_count.load(.monotonic),
         tree.entries_scanned.load(.monotonic),
         elapsed_ms,
         workers,
     });
+
+    if (cached) {
+        try out.writeAll(", from the last scan's snapshot");
+    }
+
+    try out.writeAll(")\n\n");
 
     for (rows.items) |row| {
         const share: f64 = if (root.bytes.load(.monotonic) == 0)
@@ -3374,15 +3432,18 @@ fn writeHeadlessJson(
     root_path: []const u8,
     elapsed_ms: u64,
     workers: usize,
+    cached: bool,
 ) !void {
     const root = tree.root.load(.acquire);
 
     try out.print("{{\"root\":", .{});
     try writeJsonString(out, root_path);
-    try out.print(",\"bytes\":{d},\"apparent\":{d},\"files\":{d},\"entries\":{d},\"elapsed_ms\":{d},\"threads\":{d}", .{
+    try out.print(",\"bytes\":{d},\"apparent\":{d},\"files\":{d},\"unreadable\":{d},\"cached\":{},\"entries\":{d},\"elapsed_ms\":{d},\"threads\":{d}", .{
         root.bytes.load(.monotonic),
         root.apparent.load(.monotonic),
         root.files_count.load(.monotonic),
+        root.unreadable_count.load(.monotonic),
+        cached,
         tree.entries_scanned.load(.monotonic),
         elapsed_ms,
         workers,

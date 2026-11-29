@@ -42,12 +42,23 @@ threadlocal var thread_ring: ?*linux.IoUring = null;
 threadlocal var thread_statuses: ?[]linux.Statx = null;
 threadlocal var thread_status_bits: ?[]u8 = null;
 
+/// Whether scan threads should build a ring at all. `main` sets it from
+/// `--io-uring` before any thread starts; it stays false by default,
+/// because on a real ring the batch read has been seen to wait forever
+/// for completions that never arrive, and until that is understood the
+/// plain statx walk is what ships.
+pub var ring_requested: bool = false;
+
 /// Linux needs no setup before a scan; see the macOS `init`.
 pub fn init() void {}
 
-/// Linux sets up the scanning thread's ring here, when the kernel offers
-/// one.
+/// Linux sets up the scanning thread's ring here, when `--io-uring` asked
+/// for one and the kernel offers it.
 pub fn initScanThread() void {
+    if (!ring_requested) {
+        return;
+    }
+
     var ring = linux.IoUring.init(64, 0) catch {
         return;
     };

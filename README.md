@@ -122,8 +122,13 @@ Largest files:
 ```
 
 `--runonce=json` emits the same scan as one JSON document — totals, the
-folder's children with bytes, apparent size and file counts, and the
-largest files with paths — for `jq` and friends. `--noui` is an alias.
+folder's children with bytes, apparent size and file counts, unreadable
+folders, and the largest files with paths — for `jq` and friends.
+`--noui` is an alias. A fresh run saves its snapshot, so
+`--runonce=cache` answers the same folder from the last scan in
+milliseconds; the answer says it came from the cache. `--io-uring` asks
+the Linux scan threads to read statuses through an io_uring ring —
+experimental, off by default.
 
 ## In the browser
 

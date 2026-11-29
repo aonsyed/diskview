@@ -1,12 +1,20 @@
 #!/bin/sh
 # The scanner race, inside a container: diskview as it stands now, diskview
-# as upstream shipped it, GNU du, and disktree's own command-line scanner
-# — all over the same generated fixture, same warm cache, three runs each.
+# as upstream shipped it, GNU du, disktree's own command-line scanner, and
+# diskus — over the same generated fixture, with totals cross-checked, a
+# cold round after the page cache is dropped, warm medians, and a
+# scanner-cache round.
 #
 #     sh scripts/bench-docker.sh
 #
 # The fixture takes a few minutes to create the first time and lives in a
-# named volume afterwards; everything else rebuilds from the mounted repo.
+# named volume afterwards. The diskviews are expected as host-built
+# aarch64-linux binaries under docker/bench/prebuilt/ — compiling inside
+# the container reads the source through virtiofs, which has been seen to
+# hang the Zig compiler when the host touched the files seconds earlier.
+# Without prebuilts the container builds as before. The container runs
+# privileged: dropping the page cache needs /proc/sys/vm/drop_caches, and
+# the same flag unblocks io_uring for the fork's fast path.
 
 set -eu
 
@@ -24,11 +32,11 @@ esac
 zig_version="0.16.0"
 zig_url="https://ziglang.org/download/${zig_version}/zig-${zig_arch}-linux-${zig_version}.tar.xz"
 
-echo "bench-docker: building the image (Zig + Rust)" >&2
+echo "bench-docker: building the image (Zig + Rust + diskus)" >&2
 docker build -f docker/bench/Dockerfile --build-arg "ZIG_URL=${zig_url}" -t diskview-bench docker/bench
 
 echo "bench-docker: fixture volume + builds + runs" >&2
-exec docker run --rm -t \
+exec docker run --rm -t --privileged \
     -v "$(pwd)":/work \
     -v diskview-bench-fixture:/fixture \
     -v diskview-bench-out:/out \
@@ -45,15 +53,23 @@ exec docker run --rm -t \
             echo "── fixture exists ──"
         fi
 
-        # ── Ours, in release ──
-        zig build release --prefix /out/ours --cache-dir /tmp/zig-cache --global-cache-dir /tmp/zig-global
+        # ── Binaries ──
+        # Prefer the host cross-compiled diskviews; fall back to building
+        # in the container when they are missing.
+        OURS_BIN=/work/docker/bench/prebuilt/ours/bin/diskview
+        UPSTREAM_BIN=/work/docker/bench/prebuilt/upstream/bin/diskview
 
-        # ── Upstream, as shipped, in release ──
-        if [ ! -x /out/upstream/diskview ]; then
+        if [ ! -x "$OURS_BIN" ]; then
+            zig build release --prefix /out/ours --cache-dir /tmp/zig-cache --global-cache-dir /tmp/zig-global
+            OURS_BIN=/out/ours/bin/diskview
+        fi
+
+        if [ ! -x "$UPSTREAM_BIN" ]; then
             git clone --quiet --depth 1 https://github.com/calvinalkan/diskview /tmp/upstream
             cd /tmp/upstream
             zig build release --prefix /out/upstream --cache-dir /tmp/zig-cache --global-cache-dir /tmp/zig-global
             cd /work
+            UPSTREAM_BIN=/out/upstream/bin/diskview
         fi
 
         # ── disktree-cli, the scanner without the desktop ──
@@ -67,5 +83,5 @@ exec docker run --rm -t \
         fi
 
         # ── The race ──
-        python3 docker/bench/bench.py /fixture /out/ours/bin/diskview /out/upstream/bin/diskview /out/disktree-cli
+        python3 docker/bench/bench.py /fixture "$OURS_BIN" "$UPSTREAM_BIN" /out/disktree-cli
     '
