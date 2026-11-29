@@ -132,6 +132,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         exitWithError("can't scan {s}: it isn't a folder", .{root_path});
     }
 
+    // `--runonce` answers on stdout and exits: no port, no snapshot, no
+    // server, no removal. The whole rest of `main` is the UI's.
+    if (options.runonce) {
+        try runOnce(arena, root_path, options);
+
+        return;
+    }
+
     // The port is taken before the scan starts, so a port in use stops
     // diskview before it scans for seconds.
     const socket = platform.listenLocal(options.port) catch |err| switch (err) {
@@ -295,6 +303,9 @@ const help_text = std.fmt.comptimePrint(
     \\  --threads <n>         Scanner threads. Default: {s}
     \\  --read-only           Disable removal: the page can look, never
     \\                        delete.
+    \\  --runonce[=json]      Scan once, print a ranked summary to stdout
+    \\                        (=json for a JSON document), and exit. No
+    \\                        server, no port. --noui is the same thing.
     \\  --allow-host <name>   Also accept requests for this host name (see
     \\                        Remote access). Repeatable.
     \\  -h, --help            Show this help.
@@ -336,9 +347,16 @@ const Options = struct {
     /// `--read-only` keeps the removal endpoints off: the page can look,
     /// never delete. Removal is on by default, guarded; see `removal.zig`.
     read_only: bool = false,
+
+    /// `--runonce` scans once, writes a ranked summary to stdout, and
+    /// exits without serving. `--runonce=json` writes the same scan as
+    /// one JSON document instead. `--noui` is an alias. No server starts,
+    /// and nothing is ever removed.
+    runonce: bool = false,
+    runonce_json: bool = false,
 };
 
-const Flag = enum { root, port, threads, allow_host, read_only };
+const Flag = enum { root, port, threads, allow_host, read_only, runonce };
 
 /// `parseArgs` reads the command line into options. It prints the help and
 /// returns null when the line asks for help.
@@ -378,9 +396,25 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
         const flag = flagNamed(name) orelse
             exitWithUsageError("unknown flag '{s}'", .{name});
 
-        // A switch with no value: `--read-only` means what it says.
+        // A switch with no value: `--read-only` means what it says, and
+        // so does `--runonce`, which takes an optional `=json` output
+        // format instead.
         if (flag == .read_only) {
             options.read_only = true;
+            continue;
+        }
+
+        if (flag == .runonce) {
+            options.runonce = true;
+
+            if (inline_value) |format| {
+                if (!std.mem.eql(u8, format, "json")) {
+                    exitWithUsageError("--runonce takes no value, or =json, not '{s}'", .{format});
+                }
+
+                options.runonce_json = true;
+            }
+
             continue;
         }
 
@@ -417,7 +451,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
             .allow_host => try allowed_hosts.append(arena, text),
 
             // Taken above, before the value was read.
-            .read_only => {},
+            .read_only, .runonce => {},
         }
     }
 
@@ -447,14 +481,15 @@ fn flagNamed(name: []const u8) ?Flag {
         return .read_only;
     }
 
+    if (std.mem.eql(u8, name, "--runonce") or std.mem.eql(u8, name, "--noui")) {
+        return .runonce;
+    }
+
     return null;
 }
 
-/// `exitWithUsageError` says what is wrong with the command line, on
-/// standard error, and exits with status 2.
-/// `randomBytes` fills `buffer` from the operating system's randomness.
-/// Both platforms diskview runs on keep `/dev/urandom`, and a session
-/// token needs only a few bytes of it.
+/// `homeVariable` is the user's home directory as this platform names it,
+/// or null when neither name is set.
 fn homeVariable(init: std.process.Init.Minimal) ?[:0]const u8 {
     if (builtin.os.tag == .windows) {
         return platform.variable("HOME") orelse platform.variable("USERPROFILE");
@@ -3165,6 +3200,267 @@ fn onExitSignal(signal: std.posix.SIG) callconv(.c) void {
     }
 
     idle_wakeup.signal();
+}
+
+// ─── Headless ─────────────────────────────────────────────────────────────
+//
+// `--runonce` scans once, answers on stdout, and exits. No port is taken,
+// no snapshot is saved, no removal exists: the same scan engine the UI
+// uses, with a terminal for a front end.
+
+/// `runOnce` scans `root_path` synchronously and prints what it found.
+fn runOnce(arena: std.mem.Allocator, root_path: [:0]const u8, options: Options) !void {
+    installExitHandlers();
+
+    const started_ms = monotonicMs();
+
+    const gpa = std.heap.smp_allocator;
+    const tree = try Tree.create(gpa, root_path, root_path, options.workers_count);
+    try tree.createEmptyRoot();
+
+    const memory = tree.memories.items[0];
+    const is_complete = runScan(tree, memory.root, null, root_path, memory, true, null);
+
+    if (!is_complete) {
+        exitWithError("the scan was interrupted", .{});
+    }
+
+    const elapsed_ms = monotonicMs() - started_ms;
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const out = &body.writer;
+
+    if (options.runonce_json) {
+        try writeHeadlessJson(out, tree, arena, root_path, elapsed_ms, options.workers_count);
+    } else {
+        try writeHeadlessSummary(out, tree, arena, root_path, elapsed_ms, options.workers_count);
+    }
+
+    try writeAll(1, body.written());
+}
+
+/// One entry of the summary tables: what it is called and how much it
+/// holds.
+const HeadlessRow = struct {
+    name: []const u8,
+    bytes: u64,
+    files: u64,
+    node: ?*Node = null,
+    is_dir: bool = false,
+};
+
+/// `rowsByBytes` sorts largest first.
+fn rowsByBytes(_: void, first: HeadlessRow, second: HeadlessRow) bool {
+    return first.bytes > second.bytes;
+}
+
+/// `writeHeadlessSummary` prints the human answer: the totals, the
+/// folder's own children largest first, and the biggest files anywhere
+/// under it.
+fn writeHeadlessSummary(
+    out: *std.Io.Writer,
+    tree: *Tree,
+    arena: std.mem.Allocator,
+    root_path: []const u8,
+    elapsed_ms: u64,
+    workers: usize,
+) !void {
+    const root = tree.root.load(.acquire);
+
+    var rows: std.ArrayList(HeadlessRow) = .empty;
+
+    var iterator = root.children();
+
+    while (iterator.next()) |child| {
+        const kind = child.kind.load(.monotonic);
+
+        try rows.append(arena, .{
+            .name = if (kind == .small_files) "(small files)" else child.name(),
+            .bytes = child.bytes.load(.monotonic),
+            .files = child.files_count.load(.monotonic),
+            .is_dir = kind == .directory,
+        });
+    }
+
+    std.mem.sort(HeadlessRow, rows.items, {}, rowsByBytes);
+
+    try out.print("{s}: ", .{root_path});
+    try humanSize(out, root.bytes.load(.monotonic));
+    try out.print(" in {d} files ({d} entries, {d} ms, {d} threads)\n\n", .{
+        root.files_count.load(.monotonic),
+        tree.entries_scanned.load(.monotonic),
+        elapsed_ms,
+        workers,
+    });
+
+    for (rows.items) |row| {
+        const share: f64 = if (root.bytes.load(.monotonic) == 0)
+            0
+        else
+            100.0 * @as(f64, @floatFromInt(row.bytes)) / @as(f64, @floatFromInt(root.bytes.load(.monotonic)));
+
+        try out.print("  ", .{});
+        try humanSize(out, row.bytes);
+        try out.print("  {d:5.1}%  {s}{s}", .{
+            share,
+            row.name,
+            if (row.is_dir) "/" else "",
+        });
+
+        if (row.files > 0) {
+            try out.print("  ({d} files)", .{row.files});
+        }
+
+        try out.writeByte('\n');
+    }
+
+    try out.writeAll("\nLargest files:\n");
+
+    var largest: std.ArrayList(HeadlessRow) = .empty;
+    try collectLargest(arena, root, &largest, largest_files_count_max);
+    std.mem.sort(HeadlessRow, largest.items, {}, rowsByBytes);
+
+    for (largest.items) |row| {
+        const path = try tree.nodePath(arena, row.node.?);
+
+        try out.print("  ", .{});
+        try humanSize(out, row.bytes);
+        try out.print("  {s}\n", .{path});
+    }
+}
+
+/// `collectLargest` gathers every file's node into `largest`, keeping only
+/// the `keep` biggest it meets on the way, which keeps a whole-disk walk
+/// from holding every file it saw.
+fn collectLargest(
+    arena: std.mem.Allocator,
+    folder: *Node,
+    largest: *std.ArrayList(HeadlessRow),
+    keep: usize,
+) !void {
+    var iterator = folder.children();
+
+    while (iterator.next()) |child| {
+        const kind = child.kind.load(.monotonic);
+
+        if (kind == .file) {
+            const row = HeadlessRow{
+                .name = "", // the printers name it through `nodePath`
+                .bytes = child.bytes.load(.monotonic),
+                .files = 1,
+                .node = child,
+            };
+
+            try largest.append(arena, row);
+
+            if (largest.items.len > keep * 4) {
+                std.mem.sort(HeadlessRow, largest.items, {}, rowsByBytes);
+                largest.shrinkRetainingCapacity(keep);
+            }
+        }
+
+        if (kind == .directory) {
+            try collectLargest(arena, child, largest, keep);
+        }
+    }
+}
+
+/// `writeHeadlessJson` prints the same scan as one JSON document, for
+/// scripts.
+fn writeHeadlessJson(
+    out: *std.Io.Writer,
+    tree: *Tree,
+    arena: std.mem.Allocator,
+    root_path: []const u8,
+    elapsed_ms: u64,
+    workers: usize,
+) !void {
+    const root = tree.root.load(.acquire);
+
+    try out.print("{{\"root\":", .{});
+    try writeJsonString(out, root_path);
+    try out.print(",\"bytes\":{d},\"apparent\":{d},\"files\":{d},\"entries\":{d},\"elapsed_ms\":{d},\"threads\":{d}", .{
+        root.bytes.load(.monotonic),
+        root.apparent.load(.monotonic),
+        root.files_count.load(.monotonic),
+        tree.entries_scanned.load(.monotonic),
+        elapsed_ms,
+        workers,
+    });
+
+    try out.writeAll(",\"children\":[");
+
+    var rows: std.ArrayList(HeadlessRow) = .empty;
+
+    var iterator = root.children();
+
+    while (iterator.next()) |child| {
+        const kind = child.kind.load(.monotonic);
+
+        try rows.append(arena, .{
+            .name = if (kind == .small_files) "(small files)" else child.name(),
+            .bytes = child.bytes.load(.monotonic),
+            .files = child.files_count.load(.monotonic),
+            .node = child,
+            .is_dir = kind == .directory,
+        });
+    }
+
+    std.mem.sort(HeadlessRow, rows.items, {}, rowsByBytes);
+
+    for (rows.items, 0..) |row, index| {
+        if (index > 0) {
+            try out.writeByte(',');
+        }
+
+        try out.writeAll("{\"name\":");
+        try writeJsonString(out, row.name);
+        try out.print(",\"bytes\":{d},\"apparent\":{d},\"files\":{d}}}", .{
+            row.bytes,
+            row.node.?.apparent.load(.monotonic),
+            row.files,
+        });
+    }
+
+    try out.writeAll("],\"largest\":[");
+
+    var largest: std.ArrayList(HeadlessRow) = .empty;
+    try collectLargest(arena, root, &largest, largest_files_count_max);
+    std.mem.sort(HeadlessRow, largest.items, {}, rowsByBytes);
+
+    for (largest.items, 0..) |row, index| {
+        if (index > 0) {
+            try out.writeByte(',');
+        }
+
+        const path = try tree.nodePath(arena, row.node.?);
+
+        try out.writeAll("{\"path\":");
+        try writeJsonString(out, path);
+        try out.print(",\"bytes\":{d}}}", .{row.bytes});
+    }
+
+    try out.writeAll("]}\n");
+}
+
+/// `humanSize` writes a size the way a person reads it: whole bytes below
+/// a kilobyte, one decimal above.
+fn humanSize(out: *std.Io.Writer, value: u64) !void {
+    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
+
+    var size: f64 = @floatFromInt(value);
+    var unit: usize = 0;
+
+    while (size >= 1024 and unit < units.len - 1) {
+        size /= 1024;
+        unit += 1;
+    }
+
+    if (unit == 0) {
+        try out.print("{d} B", .{value});
+    } else {
+        try out.print("{d:.1} {s}", .{ size, units[unit] });
+    }
 }
 
 // ─── Listing Folders ──────────────────────────────────────────────────────

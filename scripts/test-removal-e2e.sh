@@ -19,6 +19,26 @@ echo data > "$root/victim/other.bin"
 echo keep > "$root/keeper/keep.txt"
 echo gone > "$root/doomed/x.txt"
 
+# ── The Headless Modes ──
+#
+# `--runonce` and `--runonce=json` scan, answer on stdout, and exit
+# without ever serving or removing. They run before the server-based
+# checks, on the same fixture.
+
+if ! "$bin" --runonce --root "$root" | grep -q "victim/"; then
+    echo "e2e: --runonce did not name the victim folder" >&2
+    exit 1
+fi
+
+# The image keeps no python, so the document's shape is checked with the
+# greps its fixed layout makes exact.
+runonce_json="$("$bin" --runonce=json --root "$root")"
+
+if ! echo "$runonce_json" | grep -q '"bytes":[1-9]' ||    ! echo "$runonce_json" | grep -q '"name":"victim"'; then
+    echo "e2e: --runonce=json did not produce a valid document" >&2
+    exit 1
+fi
+
 # A shell in a container may have no HOME, and with no home there is no
 # trash: the guard refuses rather than guess. The test gives the server a
 # home of its own to trash into, before the server starts.

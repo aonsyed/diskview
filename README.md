@@ -116,6 +116,26 @@ once on the next start, with how much each folder grew or shrank;
 what your user can't, and folders that stayed unreadable are marked.
 `--read-only` keeps this fork's removal endpoints off.
 
+### Without a browser
+
+`--runonce` scans once, prints a ranked summary to stdout, and exits —
+no server, no port, nothing removed:
+
+```sh
+diskview --runonce --root ~/code
+# /Users/aon/code: 41.4 GiB in 512119 files (589184 entries, 2742 ms, 6 threads)
+#
+#    15.9 GiB   38.5%  vvo-apps/  (34116 files)
+#    6.3 GiB   15.1%  cyberpanel/  (64574 files)
+#    ...
+
+diskview --runonce=json --root ~/code | jq '.children[:5]'
+```
+
+`--runonce=json` emits one document: totals, the folder's children with
+bytes, apparent size and file counts, and the largest files with paths.
+`--noui` is an alias for `--runonce`.
+
 ### On a server
 
 The browser UI reaches anything, so a server needs only the binary and
