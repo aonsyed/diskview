@@ -2146,10 +2146,11 @@ function widenScan() {
   const root = state.status?.root_path;
   if (!root || root === '/') { toast('Already scanning the whole disk'); return; }
 
-  const cut = root.replace\/+$/, '').lastIndexOf('/');
-  if (cut <= 0) { toast('Already scanning the whole disk'); return; }
+  // `dirName` of the tree's root: `/a/b` widens to `/a`, and `/` has none.
+  const above = dirName(root);
+  if (above === '/') { toast('Already scanning the whole disk'); return; }
 
-  rescan(root.slice(0, cut));
+  rescan(above);
 }
 
 // `removalReport` shows a finished batch once and clears the marks that
