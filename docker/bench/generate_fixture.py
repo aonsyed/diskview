@@ -41,7 +41,7 @@ def main():
     # ── Checkouts ──
     # 120 repos: sources nested a few levels, a `.git` with fan-out object
     # directories, and a `node_modules` of small packages.
-    for repo_index in range(300):
+    for repo_index in range(600):
         repo = os.path.join(ROOT, "code", f"repo_{repo_index:03d}")
         os.makedirs(os.path.join(repo, ".git", "objects", "pack"), exist_ok=True)
 
@@ -73,7 +73,7 @@ def main():
     # ── Cache ──
     # 2,000 folders of tiny regenerable files: the junk a cache folder
     # really holds, where metadata cost dominates.
-    for cache_index in range(4000):
+    for cache_index in range(6000):
         folder = os.path.join(ROOT, "cache", f"entry_{cache_index:04d}")
         os.makedirs(folder, exist_ok=True)
         for file_index in range(30):
@@ -84,7 +84,7 @@ def main():
     # 4,000 medium files, one per file: the throughput-and-metadata mix.
     photo_folder = os.path.join(ROOT, "photos")
     os.makedirs(photo_folder, exist_ok=True)
-    for photo_index in range(12000):
+    for photo_index in range(16000):
         size = (150 * 1024) + (photo_index * 911) % (900 * 1024)
         write_bytes(os.path.join(photo_folder, f"img_{photo_index:04d}.jpg"), size)
         files += 1
