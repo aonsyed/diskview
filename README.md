@@ -123,6 +123,40 @@ batched Linux read, is off by default: on a real ring it waits forever
 for completions that never arrive, and that hangs open as the next
 debug.
 
+### On a live production server
+
+The same race over SSH on a real Ubuntu 24.04 server — 8 cores, two
+447 GB SSDs in RAID, and a busy `/` holding **10,525,028 entries across
+377.7 GB physical / 349.6 GiB apparent**. Every binary was built
+natively on the server into `/tmp` and removed afterwards; nothing was
+installed and no config touched. Cold = page cache dropped before each
+run; warm = median of three.
+
+| tool | cold `/` | warm `/` | cache hit |
+|---|---|---|---|
+| **diskview (this fork)** | **48.5s** | **8.3s** | **0.30s** |
+| diskview upstream v0.1.0 (server mode) | 48.5s | 8.7s | n/a — no headless cache answer |
+| disktree-cli 1.5.0 (`--mode memory`) | 186.5s | 27.2s | breaks on `/`¹ (0.4–0.6s on a 733k-entry home) |
+| diskus v0.9.0 | 58.3s | 31.3s | none |
+| du -sx | 293.2s | 37.7s | none |
+
+¹ **Finding:** disktree-cli's default redb cache never walked the disk
+at this scale — 20+ minutes at 100% single-core having issued 5,741
+syscalls while writing 383 MB into its cache DB (`--no-cache` is an
+alias for `--max-age 0`, so it still writes). `--mode memory` scans
+normally and is what's timed.
+
+Two agreement checks. On physical bytes for `/`, du and this fork
+agree to **0.004%** (377,699,246,080 vs 377,684,580,137), upstream
+counted the same 10,525,083 entries, and disktree-cli landed 1.0% low
+(~265k entries short). And the server contributed real-world chaos for
+free: the tree contains a directory literally named `full`, which its
+own JSON entry then matched the timing harness's first, naive
+completion pattern — every early upstream "0.7s scan" was that false
+match, thrown out, and the harness rebuilt on structured keys
+(`"scan":{` live, `"full":{"entries"` done) with every accepted run
+validated against its own entry count.
+
 ## Build
 
 Build from source — the fork doesn't cut binaries yet:
