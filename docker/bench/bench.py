@@ -114,6 +114,11 @@ def main():
         time_command([disktree_cli, "--no-cache", FIXTURE]),
     ))
 
+    results.append((
+        "diskus",
+        time_command(["diskus", FIXTURE]),
+    ))
+
     print(f"{'tool':<32} {'median':>10} {'min':>10} {'max':>10}")
     print("-" * 66)
     for name, times in results:

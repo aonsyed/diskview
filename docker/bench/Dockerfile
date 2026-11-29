@@ -24,6 +24,7 @@ ENV PATH="/opt/zig:${PATH}"
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH="/opt/cargo/bin:${PATH}"
 RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh \
     && sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable \
-    && rm /tmp/rustup.sh
+    && rm /tmp/rustup.sh \
+    && cargo install diskus
 
 WORKDIR /work
