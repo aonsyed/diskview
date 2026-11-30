@@ -83,6 +83,12 @@ const probe = @import("probe.zig");
 /// diskview's cache, config and state. Null until then.
 var app_paths: ?config.PathSet = null;
 
+/// The folder globs the scan prunes (config `[scan] skip` + `--skip`)
+/// and the depth cap, read by the scan workers directly. Empty globs
+/// and depth 0 (unlimited) cost nothing per folder.
+var scan_skip_globs: []const []const u8 = &.{};
+var scan_max_depth: u32 = 0;
+
 /// The settings from config.conf, loaded once in `main`; defaults until
 /// then.
 var app_settings: config.Settings = .{};
@@ -144,7 +150,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
 
         if (std.mem.eql(u8, subcommand, "config")) {
-            return cmdConfig(arena, init);
+            return cmdConfig(arena, init, args[2..]);
         }
 
         if (std.mem.eql(u8, subcommand, "policy")) {
@@ -160,7 +166,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
-    const options = try parseArgs(arena, args) orelse {
+    // ── Config Before Flags ──
+
+    // The config file loads before the command line is parsed, because
+    // the file carries the defaults the flags override: precedence is
+    // CLI > config > built-ins, one rule, everywhere.
+    const paths = try pathSetFor(arena, init);
+    app_paths = paths;
+    app_settings = config.Settings.load(
+        arena,
+        try paths.settings_file(arena),
+    ) catch .{};
+    host_name = platform.nodeName(&host_name_buffer) orelse "";
+
+    const options = try parseArgs(arena, args, &app_settings) orelse {
         // The help was printed.
         return;
     };
@@ -170,6 +189,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // The Linux platform learns about `--io-uring` before any thread that
     // would build a ring exists.
     platform.ring_requested = options.io_uring;
+
+    // The scan workers read these directly; empty globs cost nothing.
+    scan_skip_globs = options.skip;
+    scan_max_depth = app_settings.scan_max_depth;
 
     // ── Check The Root And The Port ──
 
@@ -187,15 +210,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // ── Headless ──
 
-    // Where this machine keeps diskview's files, and the machine's name
-    // for history lines. Both also serve the server mode below.
-    const paths = try pathSetFor(arena, init);
-    app_paths = paths;
-    app_settings = config.Settings.load(
-        arena,
-        try paths.settings_file(arena),
-    ) catch .{};
-    host_name = platform.nodeName(&host_name_buffer) orelse "";
+    // The paths and settings loaded before the flags were parsed serve
+    // the server mode and the history log below; see `main`'s start.
 
     const snapshot_path = try snapshotPath(arena, paths.cache_dir, root_path);
 
@@ -402,6 +418,9 @@ const help_text = std.fmt.comptimePrint(
     \\                        server, no port. --noui is the same thing.
     \\  --allow-host <name>   Also accept requests for this host name (see
     \\                        Remote access). Repeatable.
+    \\  --skip <glob>         Never descend into folders matching this path
+    \\                        glob (** crosses folders, * stays in one).
+    \\                        Repeatable; also in config as [scan] skip.
     \\  -h, --help            Show this help.
     \\
     \\Values can be given as `--flag value` or `--flag=value`. {s}
@@ -438,6 +457,11 @@ const Options = struct {
     workers_count: usize,
     allowed_hosts: []const []const u8 = &.{},
 
+    /// Folder globs the scan prunes without reading — the config file's
+    /// `[scan] skip` plus `--skip`, or empty. The workers read the same
+    /// list from `scan_skip_globs`.
+    skip: []const []const u8 = &.{},
+
     /// `--read-only` keeps the removal endpoints off: the page can look,
     /// never delete. Removal is on by default, guarded; see `removal.zig`.
     read_only: bool = false,
@@ -460,11 +484,13 @@ const Options = struct {
     runonce_cache: bool = false,
 };
 
-const Flag = enum { root, port, threads, allow_host, read_only, runonce, io_uring };
+const Flag = enum { root, port, threads, allow_host, skip, read_only, runonce, io_uring };
 
-/// `parseArgs` reads the command line into options. It prints the help and
-/// returns null when the line asks for help.
-fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
+/// `parseArgs` reads the command line into options, starting from the
+/// settings the config file already chose: an explicit flag wins, the
+/// file's value stands otherwise. It prints the help and returns null
+/// when the line asks for help.
+fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, settings: *const config.Settings) !?Options {
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             try writeAll(1, help_text);
@@ -473,9 +499,22 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
         }
     }
 
-    var options: Options = .{ .workers_count = platform.defaultWorkersCount() };
+    var options: Options = .{
+        .root = if (settings.scan_root) |root| root else platform.default_root,
+        .workers_count = if (settings.scan_threads > 0)
+            settings.scan_threads
+        else
+            platform.defaultWorkersCount(),
+        .port = if (settings.server_port > 0) settings.server_port else 8093,
+        .read_only = settings.server_read_only,
+        .io_uring = settings.scan_io_uring,
+    };
 
     var allowed_hosts: std.ArrayList([]const u8) = .empty;
+    try allowed_hosts.appendSlice(arena, settings.server_allow_hosts);
+
+    var skip_globs: std.ArrayList([]const u8) = .empty;
+    try skip_globs.appendSlice(arena, settings.scan_skip);
 
     var index: usize = 1;
 
@@ -561,12 +600,15 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
 
             .allow_host => try allowed_hosts.append(arena, text),
 
+            .skip => try skip_globs.append(arena, text),
+
             // Taken above, before the value was read.
             .read_only, .runonce, .io_uring => {},
         }
     }
 
     options.allowed_hosts = allowed_hosts.items;
+    options.skip = skip_globs.items;
 
     return options;
 }
@@ -586,6 +628,10 @@ fn flagNamed(name: []const u8) ?Flag {
 
     if (std.mem.eql(u8, name, "--allow-host")) {
         return .allow_host;
+    }
+
+    if (std.mem.eql(u8, name, "--skip")) {
+        return .skip;
     }
 
     if (std.mem.eql(u8, name, "--read-only")) {
@@ -682,6 +728,10 @@ const Kind = enum(u8) {
 
     /// A folder the scan couldn't open, or whose path is too long to open.
     unreadable,
+
+    /// A folder the config's skip list pruned: shown, never read — the
+    /// same promise a mount point makes, but by policy, not by mount.
+    skipped,
 };
 
 /// A node's name follows it in memory, so a node is one allocation of 56
@@ -3769,6 +3819,10 @@ const Worker = struct {
     entries_buffer: [64 * 1024]u8 align(8) = undefined,
     path_buffer: [platform.path_max]u8 = undefined,
 
+    /// Scratch for the skip-list check: the child path being matched
+    /// against the globs, built per folder with no allocation.
+    skip_path_buffer: [platform.path_max]u8 = undefined,
+
     fn deinit(worker: *Worker) void {
         worker.folders.deinit(Scan.scratch);
         worker.predecessor_children.deinit(Scan.scratch);
@@ -3836,6 +3890,31 @@ const Worker = struct {
                 }
 
                 if (status.is_folder) {
+                    // A folder on the skip list is shown and never read:
+                    // one glob match per rule, and only when rules exist.
+                    // `dir/**` matches `dir` itself, so skipping covers
+                    // the named folder too. The child's path is built in
+                    // a stack buffer — no allocation in the hot loop.
+                    if (scan_skip_globs.len > 0 and path.len + 1 + name.len < platform.path_max) {
+                        @memcpy(worker.skip_path_buffer[0..path.len], path[0..path.len]);
+                        worker.skip_path_buffer[path.len] = '/';
+                        @memcpy(worker.skip_path_buffer[path.len + 1 ..][0..name.len], name[0..name.len]);
+                        const full = worker.skip_path_buffer[0 .. path.len + 1 + name.len];
+
+                        var skipped = false;
+                        for (scan_skip_globs) |glob| {
+                            if (config.matchGlob(glob, full)) {
+                                skipped = true;
+                                break;
+                            }
+                        }
+
+                        if (skipped) {
+                            _ = worker.addChild(folder, name, .skipped, 0, 0);
+                            continue;
+                        }
+                    }
+
                     // The folder the tree already measured lands here as a
                     // graft, with everything under it as it stood, and the
                     // scan spends no reads on it.
@@ -4518,7 +4597,8 @@ const LinkedFiles = struct {
 // has its own snapshot under ~/.cache/diskview, named by a hash of the
 // root's path.
 
-const snapshot_magic = "diskview snapshot 6\n";
+// Snapshot format 7: adds the `skipped` folder kind.
+const snapshot_magic = "diskview snapshot 7\n";
 
 // ─── rm ───────────────────────────────────────────────────────────────────
 
@@ -5021,18 +5101,19 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     var builder = CandidateBuilder{ .arena = arena, .root_path = root_path };
     const root = tree.root.load(.acquire);
 
-    // The age gate: --min-age on the command line wins over the config
-    // file's. A candidate whose newest write anywhere inside is younger
-    // than this stays; days is what cleanup policies say.
-    var min_age_seconds: u32 = settings.clean_min_age_seconds;
+    // The age gate: --min-age on the command line wins over everything,
+    // the config's [ages] give per-tag gates, and [clean] min-age is the
+    // general default. A candidate whose newest write anywhere inside is
+    // younger than its tag's gate stays; days is what policies say.
+    var cli_min_age: ?u32 = null;
     if (min_age_arg) |arg| {
         const days = config.parseAgeDays(arg) orelse
             exitWithError("bad --min-age '{s}': days, like 7 or 30d", .{arg});
         const seconds: u64 = @as(u64, days) * 86400;
-        min_age_seconds = @intCast(@min(seconds, @as(u64, std.math.maxInt(u32))));
+        cli_min_age = @intCast(@min(seconds, @as(u64, std.math.maxInt(u32))));
     }
 
-    try builder.discover(root, &policy, tags_filter, min_age_seconds, @intCast(unixSeconds()), &candidates);
+    try builder.discover(root, &policy, tags_filter, cli_min_age, &settings, @intCast(unixSeconds()), &candidates);
 
     if (as_json) {
         var body: std.Io.Writer.Allocating = .init(arena);
@@ -5189,7 +5270,8 @@ const CandidateBuilder = struct {
         root: *Node,
         policy: *const config.Policy,
         tags_filter: ?[]const u8,
-        min_age_seconds: u32,
+        cli_min_age: ?u32,
+        settings: *const config.Settings,
         now_seconds: u64,
         candidates: *std.ArrayList(CleanCandidate),
     ) !void {
@@ -5208,10 +5290,14 @@ const CandidateBuilder = struct {
                 const never = classify.neverTouch(frame.path);
                 const tags_match = if (tags_filter) |tf| tagsContain(tf, tag.name()) else true;
 
-                // A node's mtime is the newest write anywhere inside it
-                // (the scan fetch-maxes upward), so one recent file keeps
-                // the whole folder. A folder with no date at all is not
-                // provably old, and old is what min-age asks for.
+                // The gate for this candidate: the command line's
+                // --min-age when given, else the tag's own [ages] gate,
+                // else the general min-age. A node's mtime is the newest
+                // write anywhere inside it (the scan fetch-maxes
+                // upward), so one recent file keeps the whole folder. A
+                // folder with no date at all is not provably old, and
+                // old is what min-age asks for.
+                const min_age_seconds = cli_min_age orelse settings.minAgeFor(@intFromEnum(tag));
                 const old_enough = if (min_age_seconds == 0)
                     true
                 else blk: {
@@ -5488,8 +5574,44 @@ fn writeSpark(out: *std.Io.Writer, scans: []const history_mod.ScanRecord) !void 
     }
 }
 
-fn cmdConfig(arena: std.mem.Allocator, init: std.process.Init.Minimal) !void {
+fn cmdConfig(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
     const paths = try pathSetFor(arena, init);
+
+    // `config --check` parses the settings file and names every key it
+    // would ignore — the typo report the silent parser never gives.
+    var as_check = false;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--check")) {
+            as_check = true;
+        } else {
+            exitWithError("unknown config flag '{s}'", .{arg});
+        }
+    }
+
+    const settings_path = try paths.settings_file(arena);
+    const contents = blk: {
+        break :blk platform.mapFile(settings_path) catch {
+            if (as_check) {
+                printToStderr("diskview: no settings file at {s} — nothing to check\n", .{settings_path});
+                return;
+            }
+            break :blk "";
+        };
+    };
+
+    if (as_check) {
+        const unknown = config.checkSettings(arena, contents) catch &.{};
+        if (unknown.len == 0) {
+            printToStderr("diskview: {s} — every key is known\n", .{settings_path});
+            return;
+        }
+
+        printToStderr("diskview: {s} — {d} unknown key(s), each is ignored:\n", .{ settings_path, unknown.len });
+        for (unknown) |key| {
+            printToStderr("  {s}\n", .{key});
+        }
+        std.process.exit(1);
+    }
 
     var body: std.Io.Writer.Allocating = .init(arena);
     const out = &body.writer;
@@ -5510,13 +5632,65 @@ fn cmdConfig(arena: std.mem.Allocator, init: std.process.Init.Minimal) !void {
     try out.writeAll(paths.state_dir);
     try out.writeAll("  (history.jsonl, clean.lock)\n");
 
-    const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
-    try out.print("\nsettings:    clean mode {s}, min age {d}d, history {}, rotation {d} MiB\n", .{
-        @tagName(settings.clean_mode),
-        settings.clean_min_age_seconds / 86400,
-        settings.history_enabled,
-        settings.history_rotation_bytes / (1024 * 1024),
-    });
+    const settings = config.Settings.load(arena, settings_path) catch config.Settings{};
+
+    // The effective view: what the tool will do, each key with its
+    // value, defaults included — the precedence is CLI > file > default,
+    // and this prints the file-and-default half.
+    try out.print("\n[scan]\n", .{});
+    try out.print("  root:        {s}\n", .{settings.scan_root orelse "(command line, or the platform default)"});
+    if (settings.scan_threads > 0) {
+        try out.print("  threads:     {d}\n", .{settings.scan_threads});
+    } else {
+        try out.print("  threads:     (platform default)\n", .{});
+    }
+    if (settings.scan_skip.len > 0) {
+        for (settings.scan_skip) |glob| {
+            try out.print("  skip:        {s}\n", .{glob});
+        }
+    } else {
+        try out.print("  skip:        (none — the scan reads everything on the mount)\n", .{});
+    }
+    if (settings.scan_max_depth > 0) {
+        try out.print("  max-depth:   {d}\n", .{settings.scan_max_depth});
+    }
+    if (settings.scan_io_uring) {
+        try out.print("  io-uring:    on\n", .{});
+    }
+
+    try out.print("\n[server]\n", .{});
+    try out.print("  port:        {s}\n", .{if (settings.server_port > 0) "set (see [server] port)" else "8093"});
+    if (settings.server_read_only) {
+        try out.print("  read-only:   on\n", .{});
+    }
+    for (settings.server_allow_hosts) |host| {
+        try out.print("  allow-host:  {s}\n", .{host});
+    }
+
+    try out.print("\n[clean]\n", .{});
+    try out.print("  mode:        {s}\n", .{@tagName(settings.clean_mode)});
+    try out.print("  min-age:     {d}d\n", .{settings.clean_min_age_seconds / 86400});
+    try out.print("  max-fraction: {d}% of the tree per run (0 disables)\n", .{settings.clean_max_fraction});
+
+    var any_tag_age = false;
+    const tag_names = [_][]const u8{ "cache", "build", "logs", "deps", "trash", "models", "code", "docs", "media", "git", "other" };
+    for (settings.tag_ages, 0..) |age, index| {
+        if (age > 0) {
+            try out.print("  [ages] {s}: {d}d\n", .{ tag_names[index], age / 86400 });
+            any_tag_age = true;
+        }
+    }
+    if (!any_tag_age) {
+        try out.print("  [ages]       (none — the general min-age applies to every tag)\n", .{});
+    }
+
+    try out.print("\n[history]\n", .{});
+    try out.print("  enabled:     {}\n", .{settings.history_enabled});
+    try out.print("  rotation:    {d} MiB\n", .{settings.history_rotation_bytes / (1024 * 1024)});
+
+    if (settings.security_safe_perms) {
+        try out.print("\n[security]\n  require-safe-policy-perms: on\n", .{});
+    }
 
     const policy_path = try paths.policy_file(arena);
     const loaded = config.Policy.load(arena, policy_path, paths.home) catch |err| switch (err) {

@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
     // and the bottom of removal.zig.
 
     const test_module = b.createModule(.{
-        .root_source_file = b.path("main.zig"),
+        .root_source_file = b.path("tests.zig"),
         .target = target,
         .optimize = optimize,
     });

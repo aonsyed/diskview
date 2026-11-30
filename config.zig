@@ -84,11 +84,48 @@ pub const PathSet = struct {
 
 pub const CleanMode = enum { trash, permanent };
 
+/// The tag count, for the per-tag age table. classify.zig owns the
+/// names; config.zig only needs how many there are.
+pub const tag_count = 11;
+
 pub const Settings = struct {
+    // [scan]
+    scan_root: ?[]const u8 = null,
+    scan_threads: usize = 0, // 0 = the platform default
+    scan_skip: []const []const u8 = &.{}, // globs; pruned, never read
+    scan_max_depth: u32 = 0, // 0 = unlimited
+    scan_io_uring: bool = false,
+
+    // [server]
+    server_port: u16 = 0, // 0 = the default 8093
+    server_read_only: bool = false,
+    server_allow_hosts: []const []const u8 = &.{},
+
+    // [clean]
     clean_mode: CleanMode = .trash,
     clean_min_age_seconds: u32 = 0,
+    /// A plan that would take more than this percent of the scanned tree
+    /// refuses; 0 disables the check. See SECURITY.md's blast radius.
+    clean_max_fraction: u32 = 25,
+
+    /// [ages] — per-tag minimum age in seconds, 0 = unset (the general
+    /// min-age applies). Indexed by classify tag.
+    tag_ages: [tag_count]u32 = @splat(0),
+
+    // [history]
     history_enabled: bool = true,
     history_rotation_bytes: u64 = 5 * 1024 * 1024,
+
+    // [security]
+    /// Refuse to run when the policy file is group- or world-writable
+    /// instead of warning. Off by default: warn is the gentle default.
+    security_safe_perms: bool = false,
+
+    /// The per-tag age for `tag`, falling back to the general min-age.
+    pub fn minAgeFor(settings: *const Settings, tag_index: u8) u32 {
+        const age = settings.tag_ages[tag_index];
+        return if (age != 0) age else settings.clean_min_age_seconds;
+    }
 
     pub fn load(allocator: std.mem.Allocator, path: [:0]const u8) !Settings {
         const contents = try readWholeFile(path);
@@ -127,12 +164,16 @@ fn freeContents(_: []const u8) void {
 
 /// Parses config.conf's text. Unknown keys and sections are ignored; a
 /// malformed value makes the whole file fall back to defaults (fail
-/// closed — a typo should not half-apply).
+/// closed — a typo should not half-apply). `skip` and `allow-host` are
+/// the one deliberate exception to the duplicate-key rule: each line
+/// adds one pattern.
 pub fn parseSettings(allocator: std.mem.Allocator, contents: []const u8) !Settings {
-    _ = allocator;
     var settings: Settings = .{};
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(std.heap.page_allocator);
+
+    var skip_list: std.ArrayList([]const u8) = .empty;
+    var hosts_list: std.ArrayList([]const u8) = .empty;
 
     var section: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, contents, '\n');
@@ -157,21 +198,72 @@ pub fn parseSettings(allocator: std.mem.Allocator, contents: []const u8) !Settin
             try std.fmt.allocPrint(std.heap.page_allocator, "{s}.{s}", .{ sec, key })
         else
             try std.fmt.allocPrint(std.heap.page_allocator, "{s}", .{key});
-        if (seen.contains(full_key)) {
+        const repeatable = (section != null and std.mem.eql(u8, section.?, "scan") and std.mem.eql(u8, key, "skip")) or
+            (section != null and std.mem.eql(u8, section.?, "server") and std.mem.eql(u8, key, "allow-host"));
+        if (seen.contains(full_key) and !repeatable) {
             std.heap.page_allocator.free(full_key);
             return error.BadConfig;
         }
         try seen.put(std.heap.page_allocator, full_key, {});
         if (section) |sec| {
+            if (std.mem.eql(u8, sec, "scan")) {
+                if (std.mem.eql(u8, key, "root")) {
+                    settings.scan_root = try allocator.dupe(u8, value);
+                    continue;
+                }
+                if (std.mem.eql(u8, key, "threads")) {
+                    settings.scan_threads = std.fmt.parseInt(usize, value, 10) catch return error.BadConfig;
+                    continue;
+                }
+                if (std.mem.eql(u8, key, "skip")) {
+                    try skip_list.append(allocator, try allocator.dupe(u8, value));
+                    continue;
+                }
+                if (std.mem.eql(u8, key, "max-depth")) {
+                    settings.scan_max_depth = std.fmt.parseInt(u32, value, 10) catch return error.BadConfig;
+                    continue;
+                }
+                if (std.mem.eql(u8, key, "io-uring")) {
+                    settings.scan_io_uring = parseBool(value) orelse return error.BadConfig;
+                    continue;
+                }
+            }
+            if (std.mem.eql(u8, sec, "server")) {
+                if (std.mem.eql(u8, key, "port")) {
+                    settings.server_port = std.fmt.parseInt(u16, value, 10) catch return error.BadConfig;
+                    continue;
+                }
+                if (std.mem.eql(u8, key, "read-only")) {
+                    settings.server_read_only = parseBool(value) orelse return error.BadConfig;
+                    continue;
+                }
+                if (std.mem.eql(u8, key, "allow-host")) {
+                    try hosts_list.append(allocator, try allocator.dupe(u8, value));
+                    continue;
+                }
+            }
             if (std.mem.eql(u8, sec, "clean")) {
                 if (std.mem.eql(u8, key, "mode")) {
                     settings.clean_mode = parseMode(value) orelse return error.BadConfig;
                     continue;
                 }
                 if (std.mem.eql(u8, key, "min-age")) {
-                    settings.clean_min_age_seconds = parseAgeDays(value) orelse return error.BadConfig;
+                    // parseAgeDays answers days; the gate is seconds.
+                    // Saturating: 5 billion days clamps, it doesn't wrap.
+                    const days = parseAgeDays(value) orelse return error.BadConfig;
+                    settings.clean_min_age_seconds = days *| 86400;
                     continue;
                 }
+                if (std.mem.eql(u8, key, "max-fraction")) {
+                    settings.clean_max_fraction = std.fmt.parseInt(u32, value, 10) catch return error.BadConfig;
+                    continue;
+                }
+            }
+            if (std.mem.eql(u8, sec, "ages")) {
+                const tag_index = tagIndexByName(key) orelse return error.BadConfig;
+                const days = parseAgeDays(value) orelse return error.BadConfig;
+                settings.tag_ages[tag_index] = days *| 86400;
+                continue;
             }
             if (std.mem.eql(u8, sec, "history")) {
                 if (std.mem.eql(u8, key, "enabled")) {
@@ -189,10 +281,91 @@ pub fn parseSettings(allocator: std.mem.Allocator, contents: []const u8) !Settin
                     continue;
                 }
             }
+            if (std.mem.eql(u8, sec, "security")) {
+                if (std.mem.eql(u8, key, "require-safe-policy-perms")) {
+                    settings.security_safe_perms = parseBool(value) orelse return error.BadConfig;
+                    continue;
+                }
+            }
         }
     }
 
+    settings.scan_skip = try skip_list.toOwnedSlice(allocator);
+    settings.server_allow_hosts = try hosts_list.toOwnedSlice(allocator);
+
     return settings;
+}
+
+/// `tagIndexByName` maps a config key in `[ages]` to its classify tag
+/// index, so the config file can say `cache = 30d`. Unknown names fail
+/// the file: a typo'd tag would silently never age.
+fn tagIndexByName(name: []const u8) ?u8 {
+    const names = [_][]const u8{ "cache", "build", "logs", "deps", "trash", "models", "code", "docs", "media", "git", "other" };
+    for (names, 0..) |candidate, index| {
+        if (std.mem.eql(u8, candidate, name)) {
+            return @intCast(index);
+        }
+    }
+    return null;
+}
+
+/// `checkSettings` answers what `config --check` reports: every key the
+/// parser would ignore, because it is unknown. A typo like
+/// `rotaton-mb` silently does nothing today; this names it.
+pub fn checkSettings(allocator: std.mem.Allocator, contents: []const u8) ![]const []const u8 {
+    var unknown: std.ArrayList([]const u8) = .empty;
+
+    const known = [_][]const u8{
+        "scan.root",       "scan.threads",                    "scan.skip",     "scan.max-depth", "scan.io-uring",
+        "server.port",     "server.read-only",                "server.allow-host",
+        "clean.mode",      "clean.min-age",                   "clean.max-fraction",
+        "history.enabled", "history.rotation-mb",
+        "security.require-safe-policy-perms",
+    };
+
+    var section: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, contents, '\n');
+
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#' or line[0] == ';') {
+            continue;
+        }
+
+        if (line[0] == '[') {
+            const end = std.mem.indexOfScalar(u8, line, ']') orelse continue;
+            section = std.mem.trim(u8, line[1..end], " \t");
+            continue;
+        }
+
+        const equals = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..equals], " \t");
+
+        var is_known = false;
+        if (section) |sec| {
+            if (std.mem.eql(u8, sec, "ages")) {
+                is_known = tagIndexByName(key) != null;
+            } else {
+                const full_key = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ sec, key });
+                for (known) |candidate| {
+                    if (std.mem.eql(u8, candidate, full_key)) {
+                        is_known = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!is_known) {
+            const name = if (section) |sec|
+                try std.fmt.allocPrint(allocator, "{s}.{s}", .{ sec, key })
+            else
+                try allocator.dupe(u8, key);
+            try unknown.append(allocator, name);
+        }
+    }
+
+    return unknown.toOwnedSlice(allocator);
 }
 
 fn parseMode(value: []const u8) ?CleanMode {
@@ -357,7 +530,7 @@ pub fn parsePolicy(allocator: std.mem.Allocator, contents: []const u8, home: []c
 
         if (std.mem.eql(u8, verb, "min-age")) {
             const value = std.mem.trim(u8, words.rest(), " \t");
-            policy.min_age_seconds = (parseAgeDays(value) orelse return error.BadConfig) * 86400;
+            policy.min_age_seconds = (parseAgeDays(value) orelse return error.BadConfig) *| 86400;
             saw_directive = true;
             continue;
         }

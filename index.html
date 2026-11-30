@@ -1397,6 +1397,7 @@ function renderContents() {
       if (node.kind === 'unreadable') facts.push(['not readable']);
       else if (node.unreadable) facts.push([unreadableLabel(node.unreadable), 'grow']);
       if (node.kind === 'mount_point') facts.push(['mounted here, not scanned']);
+      if (node.kind === 'skipped') facts.push(['on the skip list, not scanned']);
     }
 
     const line = element('span', 'sub');
@@ -1906,13 +1907,13 @@ function lastWrite(mtime) {
 
 function kindName(kind) {
   const smallFilesKind = `Files under ${bytes(state.status.file_node_bytes_min)}, summed`;
-  return { directory: 'Folder', file: 'File', small_files: smallFilesKind, unreadable: 'Folder, not readable', mount_point: 'Mount point, not scanned' }[kind];
+  return { directory: 'Folder', file: 'File', small_files: smallFilesKind, unreadable: 'Folder, not readable', mount_point: 'Mount point, not scanned', skipped: 'On the skip list, not scanned' }[kind];
 }
 
 // `nodeTip` describes a folder or file for the tooltip.
 function nodeTip(item) {
   const node = item.node, rows = sizeRows(node.bytes);
-  if (node.apparent !== undefined && node.kind !== 'mount_point') rows.push(['Apparent', bytes(node.apparent)]);
+  if (node.apparent !== undefined && node.kind !== 'mount_point' && node.kind !== 'skipped') rows.push(['Apparent', bytes(node.apparent)]);
   if (node.mtime) rows.push(['Last write', lastWrite(node.mtime)]);
   if (node.files > 1) rows.push(['Files', node.files.toLocaleString()]);
   rows.push(['Kind', kindName(node.kind)]);
