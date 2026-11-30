@@ -312,6 +312,11 @@ const CATEGORY = {
   media:   { label: 'Media',         color: '#e15759' },
   docs:    { label: 'Documents',     color: '#edc948' },
   cache:   { label: 'Cache',         color: '#9c755f' },
+  build:   { label: 'Build output',  color: '#d08770' },
+  logs:    { label: 'Logs',          color: '#8fa1b3' },
+  deps:    { label: 'Dependencies',  color: '#a3be8c' },
+  models:  { label: 'Model store',   color: '#b48ead' },
+  trash:   { label: 'Trash',         color: '#bf616a' },
   other:   { label: 'Other',         color: '#a1a1aa' },
 };
 
@@ -402,6 +407,20 @@ function isGitStore(node) {
 // the kind of its largest recognisable child, three levels down.
 function classifyTree(root) {
   const top = root.node;
+
+  // The server classifies its trees too (the cleanup policy matches
+  // against these tags). When it says so, its tags win and the local
+  // tables only fill in for older servers.
+  if (top.t !== undefined) {
+    const copy = (node) => {
+      node.kind_data = node.t ?? 'other';
+      node.reclaimable = node.r ? 'server' : (node.reclaimable ?? null);
+      for (const child of node.children ?? []) copy(child);
+    };
+    copy(top);
+    return;
+  }
+
   top.kind_data = 'other';
   top.reclaimable = null;
 
@@ -769,7 +788,8 @@ function renderLegend() {
   const candidates = [];
   const collect = (node, path) => {
     if (node.reclaimable && node.kind === 'directory' && path !== state.tree.path) {
-      candidates.push({ path, bytes: node.bytes ?? 0, why: RECLAIM_LABEL[node.reclaimable] ?? node.reclaimable });
+      const why = RECLAIM_LABEL[node.reclaimable] ?? (node.reclaimable === 'server' ? 'server-tagged' : node.reclaimable);
+      candidates.push({ path, bytes: node.bytes ?? 0, why });
     }
     for (const child of node.children ?? []) collect(child, `${path}/${child.name}`);
   };

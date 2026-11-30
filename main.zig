@@ -72,9 +72,11 @@ const platform = switch (builtin.os.tag) {
 const removal = @import("removal.zig");
 
 /// `config` parses the settings and the cleanup policy;
-/// `history_mod` reads and writes the scan-history JSONL log.
+/// `history_mod` reads and writes the scan-history JSONL log;
+/// `classify` is the tag tables for what kind of data each node holds.
 const config = @import("config.zig");
 const history_mod = @import("history.zig");
+const classify = @import("classify.zig");
 
 /// Resolved once in `main` and read everywhere: where this machine keeps
 /// diskview's cache, config and state. Null until then.
@@ -697,6 +699,13 @@ const Node = struct {
     /// the page can say where something is missing.
     unreadable_count: Atomic(u32) = .init(0),
 
+    /// The classification tag set by `classifyTree` — a plain byte
+    /// written once by the classify pass while a reader may already be
+    /// walking: a torn read only yields `other` (0), which the page
+    /// treats as unclassified. Not atomic on purpose; see the comment
+    /// above the type.
+    tag: u8 = @intFromEnum(classify.Tag.other),
+
     /// The path's size in the snapshot, or 0 when the snapshot doesn't have
     /// it.
     snapshot_bytes: u64 = 0,
@@ -712,7 +721,9 @@ const Node = struct {
     kind: Atomic(Kind),
 
     comptime {
-        assert(@sizeOf(Node) == 72);
+        // The tag byte fits the struct's existing alignment padding, so the
+    // size is unchanged by classification.
+    assert(@sizeOf(Node) == 72);
     }
 
     /// `create` allocates a node with its name after it. A name is at most
@@ -852,6 +863,11 @@ const Tree = struct {
     /// When the snapshot being compared with was taken, in Unix seconds, or
     /// 0 without one. It is set before the coordinator and the server start.
     snapshot_taken: i64 = 0,
+
+    /// Whether the current tree has been through `classifyTree`: cleared
+    /// whenever a new tree is published, set by the first response that
+    /// classifies it.
+    classified: Atomic(bool) = .init(false),
 
     /// A folder the page asked to scan again, which the coordinator takes
     /// and frees; a newer request replaces one it hasn't taken yet. Only the
@@ -2320,6 +2336,11 @@ fn writeTreeResponse(
     folder: *Node,
     token: ?[]const u8,
 ) WriteError!void {
+    // Tags are computed lazily once per tree version, on the first
+    // response that wants them; a response racing the pass reads
+    // untagged nodes, which the page treats as unclassified.
+    classifyTree(tree);
+
     try writeStatus(tree, out, status, token);
 
     // ── Ancestors ──
@@ -2359,6 +2380,7 @@ fn writeTreeResponse(
         .arena = arena,
         .bytes_min = @intFromFloat(folder_bytes * deep_share_min),
         .has_change = tree.snapshot_taken != 0 and !status.is_showing_snapshot,
+        .classified = tree.classified.load(.acquire),
     };
 
     try out.writeAll(",\"node\":");
@@ -2487,6 +2509,11 @@ const TreeWriter = struct {
     out: *std.Io.Writer,
     arena: std.mem.Allocator,
 
+    /// Whether the tree's nodes carry classification tags; when false,
+    /// no tag fields are emitted at all (the page falls back to its own
+    /// name tables).
+    classified: bool,
+
     /// Below the first level, a child needs this many bytes to be sent.
     bytes_min: u64,
 
@@ -2506,6 +2533,17 @@ const TreeWriter = struct {
             node.mtime.load(.monotonic),
             node.files_count.load(.monotonic),
         });
+
+        if (writer.classified) {
+            const tag = classify.Tag.fromInt(node.tag);
+
+            try writer.out.print(",\"t\":", .{});
+            try writeJsonString(writer.out, tag.name());
+
+            if (tag.auto_cleanable()) {
+                try writer.out.writeAll(",\"r\":true");
+            }
+        }
 
         const unreadable_count = node.unreadable_count.load(.monotonic);
 
@@ -4557,6 +4595,63 @@ fn recordScanHistory(tree: *Tree, cached: bool, elapsed_ms: u64) void {
             .cached = cached,
         },
     ) catch {};
+}
+
+/// `classifyTree` assigns every node a tag: the folder's own name
+/// announces it (classify.zig's tables), files go by suffix, and
+/// everything unannounced inherits its parent. One pass, O(entries):
+/// the walk starts only when the page first asks for tags on a tree
+/// version, and `tree.classified` records that it happened.
+fn classifyTree(tree: *Tree) void {
+    if (tree.classified.swap(true, .acq_rel)) {
+        return;
+    }
+
+    const Frame = struct { node: *Node, tag: classify.Tag };
+
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(std.heap.page_allocator);
+
+    const root = tree.root.load(.acquire);
+    stack.append(std.heap.page_allocator, .{ .node = root, .tag = .other }) catch {
+        tree.classified.store(false, .release);
+        return;
+    };
+
+    while (stack.pop()) |frame| {
+        const node = frame.node;
+        const kind = node.kind.load(.monotonic);
+        var tag = frame.tag;
+
+        if (kind == .directory or kind == .file) {
+            const name = node.name();
+            const own = if (kind == .directory)
+                classify.tagForFolder(name)
+            else
+                classify.tagForFile(name);
+
+            if (own) |found| {
+                tag = found;
+            } else if (!classify.inherits(frame.tag)) {
+                tag = .other;
+            }
+        } else if (kind == .mount_point or kind == .unreadable) {
+            tag = .other;
+        }
+
+        node.tag = @intFromEnum(tag);
+
+        var iterator = node.children();
+
+        while (iterator.next()) |child| {
+            stack.append(std.heap.page_allocator, .{ .node = child, .tag = tag }) catch {
+                // Out of memory mid-walk: the tags set so far stand, the
+                // rest stay `other`. The flag stays true so the page has
+                // a consistent (partial) view.
+                return;
+            };
+        }
+    }
 }
 
 fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
