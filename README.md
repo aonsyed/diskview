@@ -53,11 +53,12 @@ All three projects are MIT, like this fork; the borrowings are theirs.
 - **Widening.** `W` scans the folder above the tree's own root, grafting
   the measured tree into the wider one read for nothing — widening from
   `~` to `/` costs only what `/` holds beyond `~`.
-- **io_uring on Linux: disabled.** The batched ring reader was built and
+- **io_uring on Linux: removed.** The batched ring reader was built and
   measured, and on a real ring it waits forever for completions that
-  never arrive — and ignores SIGTERM while it does. `--io-uring` is
-  refused with that explanation; the plain read is as fast. The code
-  stays for the day the hang is understood.
+  never arrive — and ignores SIGTERM while it does. It is gone from the
+  binary rather than left behind a flag that can wedge a scan; `--io-uring`
+  is refused with that explanation, and the plain read is as fast. The
+  design is in the git history for whoever understands the hang.
 - **A command line.** `--runonce` scans once, prints a ranked summary or
   a JSON document, and exits — no browser needed. The subcommands go
   further: `clean` takes a policy and removes what it allows, `rm`

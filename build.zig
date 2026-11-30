@@ -14,16 +14,20 @@
 const std = @import("std");
 
 /// The release binary was 166 KiB (x86-64 Linux, Zig 0.16) when this limit
-/// was set upstream, and grew with what the tool gained: 262 KiB on macOS
-/// with the removal flow, 366 KiB on Linux, where the io_uring reader and
-/// the wider standard library live, and past 512 KiB with report, explain,
-/// the two-phase plan, the policy floor, incremental rescans, the
-/// hash-chained history and the metrics endpoint. The platforms differ
-/// legitimately — the same source is 529 KiB on aarch64 Linux and 675 KiB
-/// on x86-64 Linux — so the limit is set by the largest, and a limit set
-/// from one platform's number fails the next one's build (it did). The
-/// limit stays so growth has to argue for itself.
-const release_size_max = 768 * 1024;
+/// was set upstream. This fork's is 345 KiB on aarch64 Linux and 377 KiB
+/// on x86-64 Linux with everything it adds: removal, classification,
+/// configuration and policy, report, explain, the two-phase plan, the
+/// admin floor, incremental rescans, the hash-chained history and the
+/// metrics endpoint.
+///
+/// The limit had been raised three times without measuring — 256, 512,
+/// 640, 768 — while the binary was 529/675 KiB, and one line accounted
+/// for 142 KiB of that: a `std.debug.print` that pulled the whole of
+/// `std.Io.Threaded` in. So: when the binary grows, run
+/// `scripts/size-report.sh` and look before touching this number. Log
+/// lines go through `printToStderr`; each `std.mem.sort` over a new
+/// element type is 12 KB; each distinct thread entry function is 7 KB.
+const release_size_max = 448 * 1024;
 
 pub fn build(b: *std.Build) void {
     // `--release` would only pick a mode for the default build; the release

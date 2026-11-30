@@ -199,10 +199,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     platform.init();
 
-    // The Linux platform's ring is never requested: see `parseArgs`. It
-    // learns that before any thread that would build a ring exists.
-    platform.ring_requested = false;
-
     // The scan workers read these directly; empty globs cost nothing.
     scan_skip_globs = options.skip;
     scan_max_depth = app_settings.scan_max_depth;
@@ -319,7 +315,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // The coordinator saves the snapshot recursively, one stack frame per
     // folder level, so it gets a deep stack.
-    const coordinator = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, coordinate, .{tree});
+    const coordinator = try spawnThread(64 << 20, .{ .coordinator = tree });
     coordinator.detach();
 
     printToStderr("diskview: {d} threads scanning {s}, serving http://127.0.0.1:{d}/\n", .{
@@ -507,11 +503,9 @@ const Options = struct {
     /// never delete. Removal is on by default, guarded; see `removal.zig`.
     read_only: bool = false,
 
-    /// `--io-uring` asks the Linux scan threads to build an io_uring ring
-    /// and read folder statuses in batches. Off by default: on a real
-    /// ring the batched read waits forever for completions that never
-    /// arrive, which reads as a hung scan. On, it has been measured no
-    /// faster than the plain path on this fixture set.
+    /// `--io-uring` is recognised only to be refused with the reason; see
+    /// `parseArgs`. The field stays so the config's `[scan] io-uring`
+    /// key parses, and means nothing.
     io_uring: bool = false,
 
     /// `--runonce` scans once, writes a ranked summary to stdout, and
@@ -587,8 +581,9 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, settings: *co
         //
         // `--io-uring` is refused: on a real ring the batched read waits
         // forever for completions and ignores SIGTERM while it does.
-        // The code stays for the day that is understood; the flag
-        // doesn't reach it.
+        // The reader was removed rather than left behind a switch that
+        // wedges; it is in the git history for whoever understands the
+        // hang. The flag keeps its refusal so old scripts get an answer.
         if (flag == .io_uring) {
             exitWithUsageError("--io-uring is disabled: the batched read hangs on a real ring and can't be interrupted; the plain read is as fast", .{});
         }
@@ -1502,6 +1497,36 @@ fn subtreeHoldsMountPoint(node: *Node) bool {
 /// goes on answering while files move, and the report lands in the status
 /// the page polls. Only one batch runs at a time; `handleRemoval` claimed
 /// `tree.removal_active` before spawning this, and it is released here.
+/// `ThreadCall` is what a spawned thread runs. Every thread in diskview
+/// goes through `threadMain`, because `std.Thread.spawn` stamps its own
+/// start-up code — about 7 KB — for every distinct entry function, and
+/// one entry keeps one copy.
+const ThreadCall = union(enum) {
+    coordinator: *Tree,
+    removal: struct { server: Server, batch: RemovalBatch },
+    worker: struct { scan: *Scan, index: usize },
+};
+
+fn threadMain(call: *ThreadCall) void {
+    switch (call.*) {
+        .coordinator => |tree| coordinate(tree),
+        .removal => |job| runRemovals(job.server, job.batch),
+        .worker => |job| Scan.work(job.scan, job.index),
+    }
+}
+
+/// `spawnThread` starts `call` on a thread with `stack_size` of stack.
+/// The call lives as long as the thread: threads here detach, so it is
+/// never freed, as the thread's own start-up state never was.
+fn spawnThread(stack_size: usize, call: ThreadCall) std.Thread.SpawnError!std.Thread {
+    const held = std.heap.page_allocator.create(ThreadCall) catch {
+        return error.OutOfMemory;
+    };
+    held.* = call;
+
+    return std.Thread.spawn(.{ .stack_size = stack_size }, threadMain, .{held});
+}
+
 fn runRemovals(server: Server, batch: RemovalBatch) void {
     const tree = server.tree;
     const start = unixMicroseconds();
@@ -2263,10 +2288,9 @@ const Server = struct {
         // are never freed.
         const paths = parsed.paths;
 
-        const thread = std.Thread.spawn(
-            .{ .stack_size = 64 << 20 },
-            runRemovals,
-            .{ server, RemovalBatch{ .mode = parsed.mode, .paths = paths } },
+        const thread = spawnThread(
+            64 << 20,
+            .{ .removal = .{ .server = server, .batch = .{ .mode = parsed.mode, .paths = paths } } },
         ) catch
             return refuseRemoval(tree, request, .internal_server_error, "can't start removal\n");
 
@@ -2781,10 +2805,9 @@ const TreeWriter = struct {
         }
 
         // Sizes and then names order the children completely, so an
-        // unstable sort gives the same result as a stable one, which would
-        // add 6 KB to the release binary.
-        std.mem.sortUnstable(Child, children.items, {}, struct {
-            fn larger(_: void, a: Child, b: Child) bool {
+        // unstable sort gives the same result as a stable one.
+        sortBy(Child, children.items, struct {
+            fn larger(a: Child, b: Child) bool {
                 if (a.bytes != b.bytes) {
                     return a.bytes > b.bytes;
                 }
@@ -3453,10 +3476,7 @@ fn runScan(
     var spawned_count: usize = 0;
 
     for (threads, 0..) |*thread, worker_index| {
-        thread.* = std.Thread.spawn(.{ .stack_size = 8 << 20 }, Scan.work, .{
-            &scan,
-            worker_index,
-        }) catch {
+        thread.* = spawnThread(8 << 20, .{ .worker = .{ .scan = &scan, .index = worker_index } }) catch {
             break;
         };
         spawned_count += 1;
@@ -3649,8 +3669,107 @@ const HeadlessRow = struct {
 };
 
 /// `rowsByBytes` sorts largest first.
-fn rowsByBytes(_: void, first: HeadlessRow, second: HeadlessRow) bool {
+fn rowsByBytes(first: HeadlessRow, second: HeadlessRow) bool {
     return first.bytes > second.bytes;
+}
+
+/// `sortBy` orders `items` so that `before(a, b)` holds for each
+/// neighbour, with `before` meaning "comes first". Insertion sort up to
+/// 48 items — nearly every folder there is — and a heapsort beyond,
+/// deterministic both ways. Each `std.mem.sort` over a new element type
+/// stamps a pdqsort of about 12 KB into the release binary; this costs a
+/// few hundred bytes per type, and nothing here sorts enough to miss
+/// the difference.
+fn sortBy(comptime T: type, items: []T, comptime before: fn (T, T) bool) void {
+    if (items.len < 2) {
+        return;
+    }
+
+    if (items.len <= 48) {
+        var index: usize = 1;
+        while (index < items.len) : (index += 1) {
+            const item = items[index];
+            var at = index;
+            while (at > 0 and before(item, items[at - 1])) : (at -= 1) {
+                items[at] = items[at - 1];
+            }
+            items[at] = item;
+        }
+
+        return;
+    }
+
+    // A heap whose root comes last: sift it up from the leaves, then
+    // move each root to its place at the end.
+    var root: usize = items.len / 2;
+    while (root > 0) {
+        root -= 1;
+        siftDown(T, items, root, items.len, before);
+    }
+
+    var end = items.len;
+    while (end > 1) {
+        end -= 1;
+        std.mem.swap(T, &items[0], &items[end]);
+        siftDown(T, items, 0, end, before);
+    }
+}
+
+fn siftDown(
+    comptime T: type,
+    items: []T,
+    start: usize,
+    end: usize,
+    comptime before: fn (T, T) bool,
+) void {
+    var root = start;
+
+    while (true) {
+        var child = root * 2 + 1;
+        if (child >= end) {
+            return;
+        }
+
+        if (child + 1 < end and before(items[child], items[child + 1])) {
+            child += 1;
+        }
+
+        if (!before(items[root], items[child])) {
+            return;
+        }
+
+        std.mem.swap(T, &items[root], &items[child]);
+        root = child;
+    }
+}
+
+test "sortBy orders descending and is deterministic" {
+    var small: [10]u64 = undefined;
+    for (&small, 0..) |*slot, index| {
+        slot.* = @intCast((index * 7919) % 17);
+    }
+    sortBy(u64, &small, struct {
+        fn first(a: u64, b: u64) bool {
+            return a > b;
+        }
+    }.first);
+    for (small[0 .. small.len - 1], small[1..]) |a, b| {
+        try std.testing.expect(a >= b);
+    }
+
+    // Beyond the insertion-sort threshold, on many equal keys.
+    var large: [5000]u64 = undefined;
+    for (&large, 0..) |*slot, index| {
+        slot.* = @intCast((index * 31) % 97);
+    }
+    sortBy(u64, &large, struct {
+        fn first(a: u64, b: u64) bool {
+            return a > b;
+        }
+    }.first);
+    for (large[0 .. large.len - 1], large[1..]) |a, b| {
+        try std.testing.expect(a >= b);
+    }
 }
 
 /// `writeHeadlessSummary` prints the human answer: the totals, the
@@ -3682,7 +3801,7 @@ fn writeHeadlessSummary(
         });
     }
 
-    std.mem.sort(HeadlessRow, rows.items, {}, rowsByBytes);
+    sortBy(HeadlessRow, rows.items, rowsByBytes);
 
     try out.print("{s}: ", .{root_path});
     try humanSize(out, root.bytes.load(.monotonic));
@@ -3724,7 +3843,7 @@ fn writeHeadlessSummary(
 
     var largest: std.ArrayList(HeadlessRow) = .empty;
     try collectLargest(arena, root, &largest, largest_files_count_max);
-    std.mem.sort(HeadlessRow, largest.items, {}, rowsByBytes);
+    sortBy(HeadlessRow, largest.items, rowsByBytes);
 
     for (largest.items) |row| {
         const path = try tree.nodePath(arena, row.node.?);
@@ -3760,7 +3879,7 @@ fn collectLargest(
             try largest.append(arena, row);
 
             if (largest.items.len > keep * 4) {
-                std.mem.sort(HeadlessRow, largest.items, {}, rowsByBytes);
+                sortBy(HeadlessRow, largest.items, rowsByBytes);
                 largest.shrinkRetainingCapacity(keep);
             }
         }
@@ -3815,7 +3934,7 @@ fn writeHeadlessJson(
         });
     }
 
-    std.mem.sort(HeadlessRow, rows.items, {}, rowsByBytes);
+    sortBy(HeadlessRow, rows.items, rowsByBytes);
 
     for (rows.items, 0..) |row, index| {
         if (index > 0) {
@@ -3843,7 +3962,7 @@ fn writeHeadlessJson(
 
     var largest: std.ArrayList(HeadlessRow) = .empty;
     try collectLargest(arena, root, &largest, largest_files_count_max);
-    std.mem.sort(HeadlessRow, largest.items, {}, rowsByBytes);
+    sortBy(HeadlessRow, largest.items, rowsByBytes);
 
     for (largest.items, 0..) |row, index| {
         if (index > 0) {
@@ -6671,8 +6790,8 @@ fn cmdReport(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []c
         row_count += 1;
     }
 
-    std.mem.sort(Row, rows[0..row_count], {}, struct {
-        fn lessThan(_: void, a: Row, b: Row) bool {
+    sortBy(Row, rows[0..row_count], struct {
+        fn lessThan(a: Row, b: Row) bool {
             return a.bytes > b.bytes;
         }
     }.lessThan);

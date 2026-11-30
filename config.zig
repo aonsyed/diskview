@@ -150,8 +150,18 @@ pub const Settings = struct {
 
 /// A bad config file never stops the tool: defaults apply and the reason
 /// lands on stderr. Only out-of-memory propagates.
+///
+/// The message goes straight to descriptor 2, as every other log line in
+/// diskview does. `std.debug.print` would pull the whole of `std.Io`
+/// Threaded — its DNS lookups, process spawning and file locking, about
+/// 100 KB — in for one line.
 fn logBadFile(path: [:0]const u8) void {
-    std.debug.print("diskview: ignoring unreadable config {s}\n", .{path});
+    var buffer: [4 * 1024]u8 = undefined;
+    const message = std.fmt.bufPrint(&buffer, "diskview: ignoring unreadable config {s}\n", .{path}) catch {
+        return;
+    };
+
+    _ = platform.write(2, message) catch {};
 }
 
 var map_keepalive: ?[]const u8 = null;

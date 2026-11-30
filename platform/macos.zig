@@ -59,11 +59,6 @@ pub fn init() void {
     );
 }
 
-/// Whether scan threads should build an io_uring ring at all. Only the
-/// Linux platform implements rings; the flag is declared here so `main`
-/// can set it unconditionally on every platform.
-pub var ring_requested: bool = false;
-
 /// `initScanThread` asks for the scheduling class of work someone waits
 /// for, which runs on performance cores rather than efficiency cores.
 pub fn initScanThread() void {}

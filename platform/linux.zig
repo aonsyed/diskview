@@ -27,90 +27,22 @@ pub fn defaultWorkersCount() usize {
     return std.Thread.getCpuCount() catch 4;
 }
 
-/// The ring a scan thread lists with, created once for the thread. The
-/// listing asks it to read a folder's entries' statuses in batches, which
-/// turns thousands of waiting statx round trips into a handful of kernel
-/// passes. A ring the kernel or a seccomp rule refuses leaves this null,
-/// and every listing falls back to one statx per entry, as before.
-threadlocal var thread_ring: ?*linux.IoUring = null;
-
-/// The read-ahead buffers the ring's answers land in, one set per scan
-/// thread, outside the listing: a listing is passed and returned by value,
-/// and carrying 64 KiB of statuses inside it would memcpy that on every
-/// folder open, ring or no ring. One listing is read at a time on a
-/// thread, so the sharing is safe.
-threadlocal var thread_statuses: ?[]linux.Statx = null;
-threadlocal var thread_status_bits: ?[]u8 = null;
-
-/// Whether scan threads should build a ring at all. `main` sets it from
-/// `--io-uring` before any thread starts; it stays false by default,
-/// because on a real ring the batch read has been seen to wait forever
-/// for completions that never arrive, and until that is understood the
-/// plain statx walk is what ships.
-pub var ring_requested: bool = false;
-
 /// Linux needs no setup before a scan; see the macOS `init`.
 pub fn init() void {}
 
-/// Linux sets up the scanning thread's ring here, when `--io-uring` asked
-/// for one and the kernel offers it.
-pub fn initScanThread() void {
-    if (!ring_requested) {
-        return;
-    }
+/// The scan thread hooks exist for the platforms that need them; Linux
+/// needs nothing before or after a scan thread.
+///
+/// There was an io_uring reader here: a per-thread ring that read a
+/// folder's statuses in batched statx submissions. On a real ring it
+/// waited forever for completions that never arrived, and ignored
+/// SIGTERM while it did, so the flag that reached it was refused and
+/// the code removed rather than left behind a switch that wedges. The
+/// design is in the git history (platform/linux.zig before this
+/// comment) for whoever understands the hang.
+pub fn initScanThread() void {}
 
-    var ring = linux.IoUring.init(64, 0) catch {
-        return;
-    };
-
-    const stored = std.heap.page_allocator.create(linux.IoUring) catch {
-        ring.deinit();
-
-        return;
-    };
-
-    stored.* = ring;
-    thread_ring = stored;
-
-    thread_statuses = std.heap.page_allocator.alloc(linux.Statx, statuses_max) catch {
-        return;
-    };
-
-    thread_status_bits = std.heap.page_allocator.alloc(u8, statuses_max / 8) catch {
-        std.heap.page_allocator.free(thread_statuses.?);
-        thread_statuses = null;
-
-        return;
-    };
-}
-
-/// `doneScanThread` frees the thread's ring; scan threads live as long as
-/// one scan, and a ring left behind would hold its kernel buffers until
-/// the process ended.
-pub fn doneScanThread() void {
-    if (thread_ring) |ring| {
-        ring.deinit();
-        thread_ring = null;
-    }
-
-    if (thread_statuses) |statuses| {
-        std.heap.page_allocator.free(statuses);
-        thread_statuses = null;
-    }
-
-    if (thread_status_bits) |bits| {
-        std.heap.page_allocator.free(bits);
-        thread_status_bits = null;
-    }
-}
-
-inline fn bitTest(bits: []u8, slot: usize) bool {
-    return bits[slot / 8] & @as(u8, 1) << @intCast(slot % 8) != 0;
-}
-
-inline fn bitSet(bits: []u8, slot: usize) void {
-    bits[slot / 8] |= @as(u8, 1) << @intCast(slot % 8);
-}
+pub fn doneScanThread() void {}
 
 // ── Entries ──
 
@@ -255,27 +187,13 @@ pub const Entry = struct {
     status: ?Status,
 };
 
-/// How many of a batch's entries the ring reads ahead. A batch fills the
-/// same 64 KiB buffer a worker keeps, and small dirents pack densely; the
-/// rest of a bigger batch reads as it always did, one statx each.
-const statuses_max = 256;
-
 /// `Listing` reads a folder's entries in batches, as `getdents64` returns
-/// them, and each entry's status as it is taken — or, when the thread has
-/// a ring, as the ring read them ahead of the batch, one submission per
-/// entry and one wait per slice of the batch.
+/// them, and each entry's status as it is taken.
 pub const Listing = struct {
     fd: i32,
     buffer: []align(8) u8,
     size: usize = 0,
     offset: usize = 0,
-
-    /// The ring's read-ahead answers and which arrived whole, borrowed
-    /// from the thread for this listing's lifetime. Null when no ring
-    /// engaged, which costs the plain path nothing.
-    statuses: ?[]linux.Statx = null,
-    status_bits: ?[]u8 = null,
-    slot: usize = 0,
 
     /// `readBatch` reads the next batch of entries, and tells whether there
     /// was one.
@@ -288,113 +206,6 @@ pub const Listing = struct {
 
         listing.size = read_size;
         listing.offset = 0;
-        listing.slot = 0;
-
-        listing.readAhead();
-
-        return true;
-    }
-
-    /// `readAhead` asks the ring for the statuses of the batch's first
-    /// entries, one submission each, and waits for them. The entry names
-    /// live in this listing's buffer, which stays put until the next
-    /// batch, so the kernel reads the paths while the worker walks them.
-    /// Anything the ring can't do leaves the slots empty for the one-statx
-    /// path, and the batch loses nothing by it.
-    fn readAhead(listing: *Listing) void {
-        const ring = thread_ring orelse {
-            return;
-        };
-
-        const statuses = thread_statuses orelse {
-            return;
-        };
-
-        const bits = thread_status_bits orelse {
-            return;
-        };
-
-        @memset(bits, 0);
-        listing.statuses = statuses;
-        listing.status_bits = bits;
-
-        var slot: usize = 0;
-        var offset: usize = 0;
-        var submitted: usize = 0;
-
-        while (offset < listing.size and slot < statuses_max) {
-            const entry: *align(1) const linux.dirent64 = @ptrCast(
-                &listing.buffer[offset],
-            );
-
-            const name_offset = offset + @offsetOf(linux.dirent64, "name");
-            const name_z: [*:0]const u8 = @ptrCast(&listing.buffer[name_offset]);
-
-            offset += entry.reclen;
-
-            const name = std.mem.span(name_z);
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
-                continue;
-            }
-
-            const sqe = ring.get_sqe() catch {
-                return;
-            };
-
-            // The slot rides in the completion's user data, so the answers
-            // find their places however the kernel orders them.
-            sqe.prep_statx(@intCast(listing.fd), name_z, entry_flags, status_mask, &statuses[slot]);
-            sqe.user_data = slot;
-
-            slot += 1;
-            submitted += 1;
-
-            // A slice of this size keeps one wait short and the queue
-            // deeper than the kernel's own batching.
-            if (submitted == 64) {
-                if (!awaitSlice(ring, bits, submitted)) {
-                    return;
-                }
-
-                submitted = 0;
-            }
-        }
-
-        if (submitted != 0) {
-            _ = awaitSlice(ring, bits, submitted);
-        }
-    }
-
-    /// `awaitSlice` submits what was queued and waits for its answers,
-    /// then marks the slots that arrived whole.
-    fn awaitSlice(ring: *linux.IoUring, bits: []u8, submitted: usize) bool {
-        _ = ring.submit_and_wait(@intCast(submitted)) catch {
-            return false;
-        };
-
-        var completions: [64]linux.io_uring_cqe = undefined;
-        var gathered: usize = 0;
-
-        while (gathered < submitted) {
-            const count = ring.copy_cqes(completions[0..], 0) catch {
-                return false;
-            };
-
-            if (count == 0) {
-                return false;
-            }
-
-            for (completions[0..count]) |*cqe| {
-                const slot: usize = @intCast(cqe.user_data);
-                if (slot < statuses_max and cqe.res >= 0) {
-                    bitSet(bits, slot);
-                }
-
-                ring.cqe_seen(cqe);
-            }
-
-            gathered += count;
-        }
 
         return true;
     }
@@ -417,25 +228,11 @@ pub const Listing = struct {
                 continue;
             }
 
-            // The ring read this slot ahead; what it couldn't reads here,
-            // one statx, as every entry did before the ring existed.
             var status: linux.Statx = undefined;
-            const arrived = listing.slot < statuses_max and
-                listing.status_bits != null and
-                bitTest(listing.status_bits.?, listing.slot);
-
-            if (arrived) {
-                status = listing.statuses.?[listing.slot];
-            } else {
-                const statx_rc = linux.statx(listing.fd, name_z, entry_flags, status_mask, &status);
-                if (linux.errno(statx_rc) != .SUCCESS) {
-                    listing.slot += 1;
-
-                    return .{ .name = name, .status = null };
-                }
+            const statx_rc = linux.statx(listing.fd, name_z, entry_flags, status_mask, &status);
+            if (linux.errno(statx_rc) != .SUCCESS) {
+                return .{ .name = name, .status = null };
             }
-
-            listing.slot += 1;
 
             return .{ .name = name, .status = .of(status) };
         }
