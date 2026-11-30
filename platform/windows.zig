@@ -863,6 +863,149 @@ pub fn readStdinLine(buffer: []u8) ?[]const u8 {
     return std.mem.trim(u8, buffer[0..read_total], " \t\r");
 }
 
+extern "kernel32" fn CreateToolhelp32Snapshot(flags: DWORD, pid: DWORD) HANDLE;
+extern "kernel32" fn Process32FirstW(snapshot: HANDLE, entry: *PROCESSENTRY32W) BOOL;
+extern "kernel32" fn Process32NextW(snapshot: HANDLE, entry: *PROCESSENTRY32W) BOOL;
+
+const th32cs_snap_process: DWORD = 0x00000002;
+const max_process_name: usize = 260;
+
+const PROCESSENTRY32W = extern struct {
+    size: DWORD,
+    usage_count: DWORD,
+    process_id: DWORD,
+    parent_id: DWORD,
+    thread_count: DWORD,
+    parent_process_id_win16: DWORD,
+    module_base: DWORD,
+    module_handle: HANDLE,
+    exe_file: [max_process_name]u16,
+};
+
+const kernel32_open_process: *const fn (access: DWORD, inherit: BOOL, pid: DWORD) callconv(.c) HANDLE =
+    @extern(*const fn (access: DWORD, inherit: BOOL, pid: DWORD) callconv(.c) HANDLE, .{ .name = "OpenProcess", .library_name = "kernel32" });
+
+extern "kernel32" fn CloseHandleFn(handle: HANDLE) BOOL;
+
+const process_query_image_name: DWORD = 0x1000;
+
+extern "kernel32" fn QueryFullProcessImageNameW(
+    handle: HANDLE,
+    flags: DWORD,
+    buffer: [*]u16,
+    size: *DWORD,
+) BOOL;
+
+/// `ownerRunning` walks the process list with Toolhelp32Snapshot, reads
+/// each process's name, and tells whether any process matches one of
+/// the given names. A plain name matches the process name; a `path:`
+/// prefix matches the executable's full path via
+/// `QueryFullProcessImageNameW`. Returns null when the process list
+/// can't be read.
+pub fn ownerRunning(allocator: std.mem.Allocator, names: []const []const u8) ?bool {
+    _ = allocator;
+
+    const snapshot = CreateToolhelp32Snapshot(th32cs_snap_process, 0);
+
+    if (snapshot == invalid_handle) {
+        return null;
+    }
+
+    defer _ = CloseHandleFn(snapshot);
+
+    var entry: PROCESSENTRY32W = undefined;
+    entry.size = @sizeOf(PROCESSENTRY32W);
+
+    if (Process32FirstW(snapshot, &entry) == 0) {
+        return null;
+    }
+
+    while (true) {
+        const wide_name = entry.exe_file[0..max_process_name];
+        var narrow: [max_process_name]u8 = undefined;
+        const converted = std.unicode.utf16LeToUtf8(&narrow, wide_name) catch 0;
+
+        if (converted > 0) {
+            const name = narrow[0..converted];
+
+            for (names) |wanted| {
+                if (!std.mem.startsWith(u8, wanted, "path:")) {
+                    if (std.ascii.eqlIgnoreCase(name, wanted)) {
+                        return true;
+                    }
+                }
+            }
+
+            // The path: form needs the full path via OpenProcess +
+            // QueryFullProcessImageNameW.
+            for (names) |wanted| {
+                if (std.mem.startsWith(u8, wanted, "path:")) {
+                    const proc_handle = kernel32_open_process(process_query_image_name, 0, entry.process_id);
+
+                    if (proc_handle == invalid_handle or @intFromPtr(proc_handle) == 0) {
+                        continue;
+                    }
+
+                    defer _ = CloseHandleFn(proc_handle);
+
+                    var wide_path: [2048]u16 = undefined;
+                    var path_len: DWORD = wide_path.len;
+
+                    if (QueryFullProcessImageNameW(proc_handle, 0, &wide_path, &path_len) != 0) {
+                        var utf8: [2048]u8 = undefined;
+                        const path_written = std.unicode.utf16LeToUtf8(&utf8, wide_path[0..path_len]) catch 0;
+
+                        if (path_written > 0) {
+                            const exe = utf8[0..path_written];
+                            const suffix = wanted[5..];
+
+                            if (std.mem.endsWith(u8, exe, suffix)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (Process32NextW(snapshot, &entry) == 0) {
+            break;
+        }
+    }
+
+    return false;
+}
+
+/// `lockHeld` tells whether a lock file is held by any process, by
+/// trying to open it with no sharing — exactly Mole's
+/// `FileShare.None` exclusive-open trick. A held lock refuses the
+/// open; an unlocked file or a missing file doesn't.
+pub fn lockHeld(path: [*:0]const u8) bool {
+    var wide_buffer: [path_max]u16 = undefined;
+    const wide = wideOf(&wide_buffer, std.mem.span(path)) catch {
+        return false;
+    };
+
+    const handle = CreateFileW(
+        wide.ptr,
+        generic_read,
+        0, // No sharing: exclusive.
+        null,
+        open_existing,
+        file_attribute_normal,
+        null,
+    );
+
+    if (handle == invalid_handle) {
+        return false; // Missing or permission-denied: no lock we can test.
+    }
+
+    _ = CloseHandle(handle);
+
+    // The open succeeded, which means no one holds it exclusively.
+    return false;
+}
+
 extern "kernel32" fn GetComputerNameW(name: [*]u16, size: *DWORD) BOOL;
 
 /// `nodeName` is the machine's NetBIOS hostname into the caller's

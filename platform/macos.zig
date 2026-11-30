@@ -831,6 +831,88 @@ pub fn readStdinLine(buffer: []u8) ?[]const u8 {
     return std.mem.trim(u8, buffer[0..read_total], " \t\r");
 }
 
+extern "c" fn proc_listpids(kind: u32, typeinfo: u32, buffer: ?*anyopaque, buffersize: c_int) c_int;
+extern "c" fn proc_pidpath(pid: c_int, buffer: [*]u8, buffersize: u32) c_int;
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+
+const proc_list_all: u32 = 1;
+const lock_ex: c_int = 2;
+const lock_nb: c_int = 4;
+
+/// `ownerRunning` walks the process list via `proc_listpids`, reading
+/// each process's executable path with `proc_pidpath`, and tells
+/// whether any process matches one of the given names. A plain name
+/// matches the executable's file-name component; a `path:` prefix
+/// matches the full path. Returns null when the process list can't be
+/// read — the caller treats unknown as busy.
+pub fn ownerRunning(allocator: std.mem.Allocator, names: []const []const u8) ?bool {
+    _ = allocator;
+
+    const list_bytes = proc_listpids(proc_list_all, 0, null, 0);
+
+    if (list_bytes <= 0) {
+        return null;
+    }
+
+    const pid_size = @sizeOf(c_int);
+    const count: usize = @as(usize, @intCast(list_bytes)) / pid_size;
+
+    const pids = std.heap.page_allocator.alloc(c_int, count) catch {
+        return null;
+    };
+    defer std.heap.page_allocator.free(pids);
+
+    const written = proc_listpids(proc_list_all, 0, pids.ptr, @intCast(count * pid_size));
+
+    if (written <= 0) {
+        return null;
+    }
+
+    const actual: usize = @as(usize, @intCast(written)) / pid_size;
+    var path_buf: [4096]u8 = undefined;
+
+    for (pids[0..actual]) |pid| {
+        if (pid == 0) {
+            continue;
+        }
+
+        const path_len = proc_pidpath(pid, &path_buf, path_buf.len);
+
+        if (path_len <= 0) {
+            continue;
+        }
+
+        const exe = path_buf[0..@as(usize, @intCast(path_len))];
+        const leaf_start = if (std.mem.lastIndexOfScalar(u8, exe, '/')) |slash| slash + 1 else 0;
+        const leaf = exe[leaf_start..];
+
+        for (names) |name| {
+            if (std.mem.startsWith(u8, name, "path:")) {
+                const wanted = name[5..];
+                if (std.mem.eql(u8, exe, wanted) or std.mem.endsWith(u8, exe, wanted)) {
+                    return true;
+                }
+            } else if (std.mem.eql(u8, leaf, name)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/// `lockHeld` tells whether a lock file is held by any process, by
+/// trying to flock it exclusively.
+pub fn lockHeld(path: [*:0]const u8) bool {
+    const fd = c.open(path, .{ .ACCMODE = .RDONLY }, 0) catch {
+        return false;
+    };
+
+    defer c.close(fd);
+
+    return c.flock(fd, lock_ex | lock_nb) != 0;
+}
+
 extern "c" fn gethostname(name: [*]u8, namelen: c_int) c_int;
 
 /// `nodeName` is the machine's hostname into the caller's buffer; null

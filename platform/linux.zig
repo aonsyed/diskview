@@ -632,7 +632,141 @@ pub fn nodeName(buffer: []u8) ?[]const u8 {
     return buffer[0..end];
 }
 
-/// `createFolder` creates the folder `path` for its owner alone, unless it
+// ── Process Probes ──
+
+/// `ownerRunning` walks /proc, reading every process's comm and exe
+/// link, and tells whether any process's name or executable path
+/// matches one of the given names. A plain name matches `comm` exactly
+/// (so `electron[0-9]*` covers versioned system Electrons via a
+/// prefix match on the comm field); a `path:` prefix matches against
+/// the executable's full path. Returns null when /proc can't be read
+/// at all — the caller treats unknown as busy.
+pub fn ownerRunning(allocator: std.mem.Allocator, names: []const []const u8) ?bool {
+    _ = allocator;
+
+    var proc_dir = std.fs.openDirAbsolute("/proc", .{ .iterate = true }) catch {
+        return null;
+    };
+    defer proc_dir.close();
+
+    var name_buf: [256]u8 = undefined;
+    var exe_buf: [path_max]u8 = undefined;
+
+    var iterator = proc_dir.iterate();
+
+    while (iterator.next() catch null) |entry| {
+        // Only numeric directory names are processes.
+        const pid = std.fmt.parseInt(u32, entry.name, 10) catch {
+            continue;
+        };
+        _ = pid;
+
+        // comm: the process name without parameters.
+        const comm_path = std.fmt.allocPrintSentinel(
+            std.heap.page_allocator,
+            "/proc/{s}/comm",
+            .{entry.name},
+            0,
+        ) catch {
+            return null;
+        };
+        defer std.heap.page_allocator.free(comm_path);
+
+        if (readSmallFile(comm_path, &name_buf)) |comm| {
+            const trimmed = std.mem.trimRight(u8, comm, " \n");
+
+            for (names) |name| {
+                if (std.mem.eql(u8, trimmed, name)) {
+                    return true;
+                }
+
+                // Prefix match for `electron[0-9]*` style patterns.
+                if (name.len > 0 and name[name.len - 1] == '*' and
+                    std.mem.startsWith(u8, trimmed, name[0 .. name.len - 1]))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // exe: the resolved executable path.
+        const exe_path = std.fmt.allocPrintSentinel(
+            std.heap.page_allocator,
+            "/proc/{s}/exe",
+            .{entry.name},
+            0,
+        ) catch {
+            return null;
+        };
+        defer std.heap.page_allocator.free(exe_path);
+
+        if (readLink(exe_path, &exe_buf)) |exe| {
+            for (names) |name| {
+                // `path:` prefix matches against the full executable path.
+                if (std.mem.startsWith(u8, name, "path:")) {
+                    const wanted = name[5..];
+                    if (std.mem.eql(u8, exe, wanted) or std.mem.endsWith(u8, exe, wanted)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+/// `lockHeld` tells whether a lock file is held by any process, by
+/// trying to open it with an exclusive flock. A lock that can't be
+/// flocked is held; a lock that can, or that doesn't exist, isn't.
+pub fn lockHeld(path: [*:0]const u8) bool {
+    const fd = linux.openat(linux.AT.FDCWD, path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+    }, 0) catch {
+        return false; // No file: no lock.
+    };
+    defer linux.close(fd);
+
+    // LOCK_EX | LOCK_NB: grabs the lock or fails immediately.
+    const LOCK_EX: u32 = 2;
+    const LOCK_NB: u32 = 4;
+    const flock = linux.Flock{
+        .type = LOCK_EX | LOCK_NB,
+        .whence = 0,
+        .start = 0,
+        .len = 0,
+        .pid = 0,
+    };
+
+    const rc = linux.fcntl(fd, linux.F.SETLK, @intFromPtr(&flock));
+    return linux.errno(rc) != .SUCCESS; // Can't grab = held by someone.
+}
+
+fn readSmallFile(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    const fd = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0) catch {
+        return null;
+    };
+    defer linux.close(fd);
+
+    const n = linux.read(fd, buffer.ptr, buffer.len);
+
+    if (linux.errno(n) != .SUCCESS or n == 0) {
+        return null;
+    }
+
+    return buffer[0..n];
+}
+
+fn readLink(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    const n = linux.readlinkat(linux.AT.FDCWD, path, buffer);
+
+    if (linux.E.init(n) != .SUCCESS or n <= 0) {
+        return null;
+    }
+
+    return buffer[0..n];
+}
 /// exists.
 pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
     const mkdir_rc = linux.mkdirat(linux.AT.FDCWD, path, 0o700);
