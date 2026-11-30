@@ -946,6 +946,17 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
     }
 }
 
+/// `fileIsShared` tells whether a file is writable by group or others
+/// — a policy anyone else on the machine could edit. Null when the
+/// file can't be read.
+pub fn fileIsShared(path: [*:0]const u8) ?bool {
+    var status: c.Stat = undefined;
+    if (c.stat(path, &status) != 0) {
+        return null;
+    }
+    return (status.mode & 0o022) != 0;
+}
+
 /// `pidAlive` tells whether a process with the given id exists — the
 /// stale-lockfile test: the clean lock names its owner, and a dead
 /// owner's lock may be taken over. EPERM means the process exists but

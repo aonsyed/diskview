@@ -1040,6 +1040,13 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
     }
 }
 
+/// `fileIsShared` has no mode bits to read on Windows, where access is
+/// an ACL question; false means "not known to be shared".
+pub fn fileIsShared(path: [*:0]const u8) ?bool {
+    _ = path;
+    return false;
+}
+
 /// `pidAlive` tells whether a process with the given id is still
 /// running — the stale-lockfile test: the clean lock names its owner,
 /// and a dead owner's lock may be taken over. A SYNCHRONIZE handle that

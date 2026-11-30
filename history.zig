@@ -105,17 +105,122 @@ pub fn appendEvent(state_file: [:0]const u8, rotation_bytes: u64, record: EventR
 /// Appends pre-rendered JSONL bytes after rotating the file if it has
 /// grown past the soft limit. The parent folder is created on demand —
 /// the state dir usually doesn't exist until the first scan.
+///
+/// Each line also carries `"prev"`, a hash of the line before it: the
+/// log is a chain, and `history verify` can tell where it was edited.
 fn appendLine(state_file: [:0]const u8, rotation_bytes: u64, line: []const u8) !void {
     createParentFolders(state_file);
+
+    const previous = lastLineHash(state_file);
+
     rotateIfNeeded(state_file, rotation_bytes);
 
     const fd = try platform.openAppend(state_file);
     defer platform.close(fd);
 
+    var full: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer full.deinit();
+
+    // `line` ends with `}` and a newline; the chain field goes inside
+    // the closing brace.
+    const body = line[0 .. line.len - 2];
+    try full.writer.writeAll(body);
+    try full.writer.writeAll(",\"prev\":\"");
+    try full.writer.print("{x:0>16}", .{previous orelse 0});
+    try full.writer.writeAll("\"}\n");
+
     var written: usize = 0;
-    while (written < line.len) {
-        written += try platform.write(fd, line[written..]);
+    const bytes = full.written();
+    while (written < bytes.len) {
+        written += try platform.write(fd, bytes[written..]);
     }
+}
+
+/// `lineHash` is what a chain link holds: a hash of the whole line,
+/// newline included, as it lies in the file.
+pub fn lineHash(line: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, line);
+}
+
+/// `lastLineHash` hashes the file's last complete line, or answers null
+/// for a file without one.
+fn lastLineHash(state_file: [:0]const u8) ?u64 {
+    const contents = platform.mapFile(state_file) catch {
+        return null;
+    };
+    defer platform.unmapFile(contents);
+
+    return lastLineOf(contents);
+}
+
+/// `lastLineOf` hashes the last complete line in `contents`: the run
+/// of bytes from after the second-to-last newline through the last one.
+pub fn lastLineOf(contents: []const u8) ?u64 {
+    if (contents.len == 0 or contents[contents.len - 1] != '\n') {
+        return null;
+    }
+
+    const end = contents.len - 1; // The final newline, excluded.
+    if (end == 0) {
+        return null;
+    }
+
+    const start = if (std.mem.findScalarLast(u8, contents[0..end], '\n')) |newline|
+        newline + 1
+    else
+        0;
+
+    if (start >= end) {
+        return null;
+    }
+
+    return lineHash(contents[start .. end + 1]);
+}
+
+/// `VerifyResult` is what `history verify` found.
+pub const VerifyResult = struct {
+    lines: usize = 0,
+    /// The first line whose link doesn't match, 1-based, or null.
+    broken_at: ?usize = null,
+};
+
+/// `verifyChain` walks the lines of one file and checks every link
+/// against the hash of the line before it. The first line of a file
+/// links to the file that was rotated before it, so it isn't checked
+/// here.
+pub fn verifyChain(contents: []const u8) VerifyResult {
+    var result: VerifyResult = .{};
+
+    var previous: ?[]const u8 = null;
+    var position: usize = 0;
+
+    while (std.mem.indexOfScalarPos(u8, contents, position, '\n')) |newline| {
+        const line = contents[position .. newline + 1];
+        position = newline + 1;
+        result.lines += 1;
+
+        if (previous) |before| {
+            const expected = lineHash(before);
+            const found = prevField(line);
+            if (found == null or found.? != expected) {
+                result.broken_at = result.lines;
+                return result;
+            }
+        }
+
+        previous = line;
+    }
+
+    return result;
+}
+
+/// `prevField` reads the line's `"prev"` link, or null without one.
+fn prevField(line: []const u8) ?u64 {
+    const key = "\"prev\":\"";
+    const at = std.mem.indexOf(u8, line, key) orelse return null;
+    const rest = line[at + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    return std.fmt.parseInt(u64, rest[0..end], 16) catch null;
 }
 
 /// `createParentFolders` makes every missing folder above `path`, one

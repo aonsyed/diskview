@@ -4791,7 +4791,7 @@ fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const
     // blacklists never goes, whatever the command line says — and the
     // admin floor's denies ride on top, since they cannot be talked
     // out of by any user rule.
-    const rm_effective = try effectivePolicy(arena, paths, null, "rm");
+    const rm_effective = try effectivePolicy(arena, paths, null, &settings, "rm");
     const policy: ?config.Policy = rm_effective.policy;
 
     // One guard for the whole batch: root "/" makes Guard.check's
@@ -5071,17 +5071,35 @@ fn effectivePolicy(
     arena: std.mem.Allocator,
     paths: config.PathSet,
     policy_arg: ?[]const u8,
+    settings: *const config.Settings,
     comptime verb: []const u8,
 ) !EffectivePolicy {
     const policy_path = if (policy_arg) |pa| try arena.dupeZ(u8, pa) else try paths.policy_file(arena);
+    var had_file = true;
     const user = config.Policy.load(arena, policy_path, paths.home) catch |err| switch (err) {
-        error.OpenFailed => config.Policy{ .allow_tags = &.{ "cache", "build" } },
+        error.OpenFailed => blk: {
+            had_file = false;
+            break :blk config.Policy{ .allow_tags = &.{ "cache", "build" } };
+        },
         error.BadConfig => {
             printToStderr("diskview: policy {s} is invalid; " ++ verb ++ " refuses to run\n", .{policy_path});
             std.process.exit(1);
         },
         else => return err,
     };
+
+    // A policy anyone else on the machine can edit isn't this user's
+    // policy: group- or world-writable warns by default, and refuses
+    // when [security] require-safe-policy-perms is on.
+    if (had_file) {
+        if (platform.fileIsShared(policy_path) orelse false) {
+            if (settings.security_safe_perms) {
+                printToStderr("diskview: policy {s} is writable by group or others; " ++ verb ++ " refuses to run (chmod it, or turn off [security] require-safe-policy-perms)\n", .{policy_path});
+                std.process.exit(1);
+            }
+            printToStderr("diskview: warning: policy {s} is writable by group or others — anyone on this machine can change what it allows\n", .{policy_path});
+        }
+    }
 
     if (floorPath(arena)) |floor| {
         const floor_policy = config.Policy.loadFloor(arena, floor, paths.home) catch |err| switch (err) {
@@ -5524,6 +5542,8 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     var min_age_arg: ?[]const u8 = null;
     var plan_out_arg: ?[]const u8 = null;
     var execute_arg: ?[]const u8 = null;
+    var allow_fraction: ?u32 = null;
+    var force_permanent = false;
     var index: usize = 0;
 
     while (index < args.len) : (index += 1) {
@@ -5539,6 +5559,13 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
         else if (std.mem.eql(u8, arg, "--min-age")) { index += 1; min_age_arg = args[index]; }
         else if (std.mem.eql(u8, arg, "--plan-out")) { index += 1; plan_out_arg = args[index]; }
         else if (std.mem.eql(u8, arg, "--execute")) { index += 1; execute_arg = args[index]; }
+        else if (std.mem.eql(u8, arg, "--allow-fraction")) {
+            index += 1;
+            if (index == args.len) exitWithError("--allow-fraction needs a percentage", .{});
+            allow_fraction = std.fmt.parseInt(u32, args[index], 10) catch
+                exitWithError("--allow-fraction takes a percentage, not '{s}'", .{args[index]});
+        }
+        else if (std.mem.eql(u8, arg, "--force-permanent")) { force_permanent = true; }
         else { exitWithError("unknown clean flag '{s}'", .{arg}); }
     }
 
@@ -5556,7 +5583,7 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
 
     const mode: config.CleanMode = if (permanent) .permanent else settings.clean_mode;
 
-    const effective = try effectivePolicy(arena, paths, policy_arg, "clean");
+    const effective = try effectivePolicy(arena, paths, policy_arg, &settings, "clean");
     const policy = effective.policy;
     const policy_path = effective.path;
 
@@ -5696,6 +5723,44 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
 
         candidates.clearRetainingCapacity();
         try candidates.appendSlice(arena, kept.items);
+    }
+
+    // ── Blast Radius ──
+    //
+    // A plan that would take more of the tree than [clean]
+    // max-fraction allows is a policy that matched too much, not a
+    // cleanup: it refuses unless this run says so with --allow-fraction.
+    var planned_bytes: u64 = 0;
+    for (candidates.items) |candidate| {
+        if (!candidate.owner_busy) {
+            planned_bytes += candidate.bytes;
+        }
+    }
+
+    const tree_total = root.bytes.load(.monotonic);
+    const fraction_limit = if (allow_fraction) |limit| limit else settings.clean_max_fraction;
+
+    // Small trees are exempt: there a cache legitimately is most of
+    // what was asked about. One GiB is where a runaway policy starts
+    // to matter.
+    const blast_radius_min_bytes: u64 = 1 << 30;
+
+    if (fraction_limit > 0 and tree_total >= blast_radius_min_bytes and planned_bytes * 100 / tree_total > fraction_limit) {
+        exitWithError(
+            "the plan would take {d}% of {s} ({d} bytes of {d}); [clean] max-fraction is {d}% — check the policy, or pass --allow-fraction {d}",
+            .{ planned_bytes * 100 / tree_total, root_path, planned_bytes, tree_total, fraction_limit, planned_bytes * 100 / tree_total },
+        );
+    }
+
+    // ── Permanent, Unattended ──
+    //
+    // `--permanent --yes` with nobody watching is forever. It takes a
+    // deliberate line in the config file (mode = permanent), or this
+    // run's explicit --force-permanent; a terminal still asks.
+    if (mode == .permanent and yes and !platform.stdinIsTty() and
+        settings.clean_mode != .permanent and !force_permanent)
+    {
+        exitWithError("refusing --permanent --yes unattended: set [clean] mode = permanent in the config file, or pass --force-permanent", .{});
     }
 
     if (as_json) {
@@ -6033,6 +6098,26 @@ fn writeCsvField(out: *std.Io.Writer, field: []const u8) !void {
 }
 
 fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
+    // `history verify` checks the log's hash chain: every line carries
+    // a hash of the one before it, so an edited or inserted line shows.
+    if (args.len > 0 and std.mem.eql(u8, args[0], "verify")) {
+        const paths = try pathSetFor(arena, init);
+        const file = try paths.history_file(arena);
+        const contents = platform.mapFile(file) catch {
+            printToStderr("diskview: no history yet at {s}\n", .{file});
+            return;
+        };
+
+        const result = history_mod.verifyChain(contents);
+        if (result.broken_at) |line| {
+            printToStderr("diskview: {s}: BROKEN — line {d} of {d} does not follow from the one before it (edited, inserted, or written by another tool)\n", .{ file, line, result.lines });
+            std.process.exit(1);
+        }
+
+        printToStderr("diskview: {s}: {d} lines, chain intact\n", .{ file, result.lines });
+        return;
+    }
+
     var filter_root: ?[]const u8 = null;
     var as_json = false;
     var want_spark = false;
@@ -6501,7 +6586,8 @@ fn cmdExplain(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
     }
 
     const paths = try pathSetFor(arena, init);
-    const effective = try effectivePolicy(arena, paths, null, "explain");
+    const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
+    const effective = try effectivePolicy(arena, paths, null, &settings, "explain");
     const policy = effective.policy;
 
     const home = homeDirectory(init);
