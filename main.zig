@@ -392,7 +392,8 @@ const help_text = std.fmt.comptimePrint(
     \\  -p, --port <port>     Port to listen on, on 127.0.0.1. Default: 8093
     \\  --threads <n>         Scanner threads. Default: {s}
     \\  --read-only           Disable removal: the page can look, never
-    \\                        delete.
+    \\                        delete, and clean and rm refuse while it
+    \\                        is set.
     \\  --runonce[=json|cache] Scan once, print a ranked summary to stdout
     \\                        (=json for a JSON document, =cache to answer
     \\                        from the last scan's snapshot), and exit. No
@@ -4535,6 +4536,8 @@ fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const
             permanent = true;
         } else if (std.mem.eql(u8, arg, "--trash")) {
             permanent = false;
+        } else if (std.mem.eql(u8, arg, "--read-only")) {
+            exitWithError("rm: --read-only disables removal; run rm without it", .{});
         } else if (std.mem.startsWith(u8, arg, "-")) {
             exitWithError("unknown rm flag '{s}'", .{arg});
         } else {
@@ -4937,6 +4940,7 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
         else if (std.mem.eql(u8, arg, "--dry-run")) { yes = false; }
         else if (std.mem.eql(u8, arg, "--json")) { as_json = true; }
         else if (std.mem.eql(u8, arg, "--permanent")) { permanent = true; }
+        else if (std.mem.eql(u8, arg, "--read-only")) { exitWithError("clean: --read-only disables removal; run clean without it", .{}); }
         else if (std.mem.eql(u8, arg, "--root")) { index += 1; root_arg = args[index]; }
         else if (std.mem.eql(u8, arg, "--policy")) { index += 1; policy_arg = args[index]; }
         else if (std.mem.eql(u8, arg, "--tags")) { index += 1; tags_filter = args[index]; }

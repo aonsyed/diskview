@@ -45,8 +45,9 @@ All three projects are MIT, like this fork; the borrowings are theirs.
 - **Kinds of data.** Colour means code, agent scratch, toolchains, synced
   folders, git, media, documents, caches; a diagonal hatch marks space
   that can plausibly be had back. The legend strip names the largest
-  reclaimable folders in view. The classification runs in the page, on
-  the names the tree already carries.
+  reclaimable folders in view. The classification lives in Zig
+  (`classify.zig`) — one source of truth for the page's colours and the
+  cleanup engine's rules alike.
 - **Widening.** `W` scans the folder above the tree's own root, grafting
   the measured tree into the wider one read for nothing — widening from
   `~` to `/` costs only what `/` holds beyond `~`.
@@ -55,8 +56,17 @@ All three projects are MIT, like this fork; the borrowings are theirs.
   entry, and falls back to the plain path whenever the ring isn't
   offered, with nothing lost.
 - **A command line.** `--runonce` scans once, prints a ranked summary or
-  a JSON document, and exits — no browser needed. See *Without a
-  browser* below.
+  a JSON document, and exits — no browser needed. The subcommands go
+  further: `clean` takes a policy and removes what it allows, `rm`
+  deletes named paths through the guards, `history` charts size over
+  time from an append-only log. See *The command line* below.
+- **A policy, a memory.** Two small files — `config.conf` for settings,
+  `policy.conf` for allow/deny rules by tag and path glob, with age
+  gates — decide what an unattended cleanup may take, on a laptop or
+  under a cron on a server. Deny wins; a policy that fails to parse
+  stops the run; policy can narrow the guards, never widen them. Every
+  scan and every cleanup appends to one JSONL history log that
+  `diskview history` renders as a table or a sparkline.
 - **Windows.** The scan walks with `GetFileInformationByHandleEx`, which
   hands each entry's name, file id, allocation, shown size and last write
   over in one call; trash is the Recycle Bin; junctions stay out of the
@@ -199,6 +209,35 @@ milliseconds; the answer says it came from the cache. `--io-uring` asks
 the Linux scan threads to read statuses through an io_uring ring —
 experimental, off by default.
 
+## The command line
+
+Five subcommands turn the scanner into a tool that can be run again:
+
+| command | does |
+| --- | --- |
+| `clean` | policy-driven cleanup of what classifies as auto-cleanable |
+| `rm PATH...` | remove named paths, through the same guards |
+| `history [ROOT]` | size of a folder over time, from the log |
+| `config` | where the config, policy, history and snapshots live |
+| `policy validate [F]` | check a policy file parses |
+
+`clean` prints its plan and asks `[y/N]` on a terminal; `--yes`
+executes and `--json` prints the plan as JSON (the mode a cron run
+parses). On a non-terminal, nothing executes without `--yes`. Its
+flags narrow a run — `--tags cache,logs`, `--min-age 30d`,
+`--permanent`, `--policy FILE`, `--root DIR` — and the policy file
+decides the rest. `rm` trashes by default (`--permanent` for real
+deletion), asks unless `--yes`, and refuses without `--yes` on a
+non-terminal.
+
+Every scan and every cleanup appends a line to `history.jsonl`; the
+`history` subcommand renders the timeline, deltas included, with
+`--spark` drawing bytes-over-time as a sparkline and `--json` handing
+over the raw lines. The grammar of both files, the tags, and worked
+examples are in [docs/CONFIG.md](docs/CONFIG.md); running it
+unattended on a server is the subject of [docs/SERVER.md](docs/SERVER.md);
+what stands between `--yes` and your files is [docs/SECURITY.md](docs/SECURITY.md).
+
 ## In the browser
 
 Run the binary and open <http://127.0.0.1:8093/>. Double-click a box to
@@ -266,6 +305,18 @@ path, and its safety is the part that matters:
 - The guards refuse more than permissions allow, because packages and the
   system own folders a root user could delete; see the list under *What
   the fork adds*.
+- The CLI removals (`clean`, `rm`) run the same guards under a policy
+  that can only narrow: deny beats allow, a policy that fails to parse
+  stops the run, a set of stores (`~/.ssh`, `~/.gnupg`, model stores,
+  browser cookie and login databases, keychains) is never selectable no
+  matter what a file says, and every candidate is re-identified on the
+  disk and re-probed — is the owning app running, does it hold its lock
+  — at the moment of removal, with "can't tell" counting as *busy*.
+  The full model, and what it does not protect against, is
+  [docs/SECURITY.md](docs/SECURITY.md).
+- Two clean runs never interleave: the first takes a lock carrying its
+  pid; a run killed mid-flight has its lock taken over by the next one
+  only after the pid is confirmed gone.
 - Trash is the default; permanent delete is the one that asks twice.
 - Removal requests carry a per-launch token in a header a cross-site form
   cannot set, and the server still answers only Host names other websites
@@ -274,8 +325,9 @@ path, and its safety is the part that matters:
   through DNS rebinding nor start scans or removals through CSRF.
 - `--runonce` never removes at all: it is a scan and a print, nothing
   more.
-- `--read-only` turns removal off entirely, and then this is upstream's
-  tool again: the only file it writes is its last scan in
+- `--read-only` turns removal off entirely — the page can look, never
+  delete, and `clean` and `rm` refuse while it is set — and then this
+  is upstream's tool again: the only file it writes is its last scan in
   `~/.cache/diskview`, listening on 127.0.0.1 only. `--allow-host` names
   a proxy, as upstream's does.
 
@@ -289,10 +341,16 @@ make test    # docker; guard rules, trash, permanent deletion, e2e over HTTP
 ```
 
 A Debian-plus-Zig image runs the unit tests against a scratch root, then
-drives the whole removal flow over HTTP — token refusals, a trash with
-its `.trashinfo` record, a scanned-root refusal, a permanent tree
-deletion — and checks on the disk what survived. The headless modes are
-exercised on the same fixture.
+drives the whole flow end to end — token refusals, a trash with its
+`.trashinfo` record, a scanned-root refusal, a permanent tree deletion —
+plus the command line the fork adds: `history` reading back what the
+scans wrote, `config` and `policy validate` on good and bad files, `rm`
+refusing without `--yes`, refusing the home folder, refusing a
+deny-ruled path, then trashing and permanently deleting for real, and
+`clean` removing exactly the policy-approved folders of a fixture while
+the model store, the source code and the untagged folders survive — and
+checking on the disk what survived. The headless modes are exercised on
+the same fixture.
 
 ## License
 
