@@ -86,18 +86,21 @@ date at all is not provably old, so it stays too.
 
 ## Checking a policy before you trust it
 
-    diskview policy validate ~/.config/diskview/policy.conf
-    # policy ~/.config/diskview/policy.conf: OK (exit 0)
+    $ diskview policy validate ~/.config/diskview/policy.conf
+    /home/you/.config/diskview/policy.conf: OK — 2 allow tags, 1 allow paths, 2 deny tags, 0 deny paths, mode trash, min age 7d
 
-A policy that fails to parse makes `clean` refuse to run entirely —
-fail closed. A half-understood file never half-executes.
+Validation exit codes: 0 parses, 1 refuses (missing file or bad
+grammar). A policy that fails to parse makes `clean` refuse to run
+entirely — fail closed. A half-understood file never half-executes.
 
 ## Trying it without trusting it
 
     diskview clean --json                  # the plan as JSON, changes nothing
     diskview clean                         # the plan, asks [y/N] on a terminal
     diskview clean --yes                   # executes (refuses on non-tty without it)
+    diskview clean --yes --dry-run         # plan only, however far the flags go
 
 The `--json` plan names every candidate with its path, size, tag,
 whether its owning app is running, and the rule that selected it — the
-same document a cron run should parse.
+same document a cron run should parse. `rm` takes `--permanent` for
+real deletion and `--trash` to say the default out loud.

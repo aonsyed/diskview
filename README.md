@@ -30,8 +30,9 @@ All three projects are MIT, like this fork; the borrowings are theirs.
   always asks first. Nothing happens until the review's commit, and the
   server checks every path again on its side. The guards refuse the
   scanned root, the filesystem root, your home folder and everything
-  holding it, system trees (`/usr`, `/nix/store`, Homebrew, …), and
-  anything a disk is mounted inside. Symlinks are unlinked, never
+  holding it, system trees (`/usr`, `/nix/store`, Homebrew,
+  `C:\Windows`, …), and anything a disk is mounted inside. Symlinks are
+  unlinked, never
   followed; nothing is passed through a shell; missing information
   refuses. Trash by default: `~/.Trash` on macOS, the XDG trash with a
   `.trashinfo` record on Linux, the Recycle Bin through the shell on
@@ -46,8 +47,9 @@ All three projects are MIT, like this fork; the borrowings are theirs.
   folders, git, media, documents, caches; a diagonal hatch marks space
   that can plausibly be had back. The legend strip names the largest
   reclaimable folders in view. The classification lives in Zig
-  (`classify.zig`) — one source of truth for the page's colours and the
-  cleanup engine's rules alike.
+  (`classify.zig`): the server tags every tree it serves, the page
+  renders those tags, and the page's own tables fill in only for older
+  servers that send none.
 - **Widening.** `W` scans the folder above the tree's own root, grafting
   the measured tree into the wider one read for nothing — widening from
   `~` to `/` costs only what `/` holds beyond `~`.

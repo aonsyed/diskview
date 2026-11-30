@@ -46,7 +46,7 @@ pub const Guard = struct {
 
     /// Absolute trees that a package or the system owns. Both directions
     /// refuse: deleting inside one, and deleting a folder that holds one.
-    system_trees: []const []const u8 = default_system_trees,
+    system_trees: []const []const u8 = platform_system_trees,
 
     /// Where trash goes, overriding the user's own trash, for tests.
     trash_dir: ?[:0]const u8 = null,
@@ -79,6 +79,20 @@ pub const Guard = struct {
         "/Volumes",
     };
 
+    /// `windows_system_trees` is what Windows itself owns — what an
+    /// administrator could delete but a cleaner must never reach.
+    pub const windows_system_trees: []const []const u8 = &.{
+        "C:\\Windows",
+        "C:\\Program Files",
+        "C:\\Program Files (x86)",
+        "C:\\ProgramData",
+    };
+
+    const platform_system_trees = switch (builtin.os.tag) {
+        .windows => windows_system_trees,
+        else => default_system_trees,
+    };
+
     /// `check` decides whether `path` may be removed at all. It answers
     /// with the reason it refused, or null to go on. `is_directory` is what
     /// the tree says the node is, and `holds_mount_point` is what the tree
@@ -93,7 +107,7 @@ pub const Guard = struct {
         // The path must be a clean absolute path under the root: the client
         // builds it from names the tree served, and anything that would
         // climb, repeat or shorten is an attempt, not a name.
-        if (!std.mem.startsWith(u8, path, "/") or
+        if (!pathIsAbsolute(path) or
             containsComponent(path, "..") or
             containsComponent(path, ".") or
             containsEmptyComponent(path))
@@ -110,7 +124,7 @@ pub const Guard = struct {
 
         // The filesystem root can never be under the root, but a root at a
         // deep path keeps the check honest on its own terms.
-        if (std.mem.eql(u8, path, "/")) {
+        if (isFilesystemRoot(path)) {
             return .the_filesystem_root;
         }
 
@@ -173,7 +187,7 @@ pub const Guard = struct {
         is_directory: bool,
         holds_mount_point: bool,
     ) ?Refusal {
-        if (!std.mem.startsWith(u8, path, "/") or
+        if (!pathIsAbsolute(path) or
             containsComponent(path, "..") or
             containsComponent(path, ".") or
             containsEmptyComponent(path))
@@ -181,7 +195,7 @@ pub const Guard = struct {
             return .not_a_clean_path;
         }
 
-        if (std.mem.eql(u8, path, "/")) {
+        if (isFilesystemRoot(path)) {
             return .the_filesystem_root;
         }
 
@@ -246,6 +260,55 @@ pub const Refusal = enum {
     }
 };
 
+/// `isSep` tells whether a byte separates path components. Windows
+/// accepts both of its shapes; POSIX paths have one separator.
+fn isSep(byte: u8) bool {
+    if (builtin.os.tag == .windows) {
+        return byte == '/' or byte == '\\';
+    }
+    return byte == '/';
+}
+
+/// `pathIsAbsolute` tells whether a path starts at a root: `/` on
+/// POSIX, a drive letter (`C:\`) on Windows. UNC paths never reach the
+/// guard — the scanner doesn't cross them — so a drive letter is the
+/// only absolute shape to accept.
+fn pathIsAbsolute(path: []const u8) bool {
+    if (path.len == 0) {
+        return false;
+    }
+
+    if (path[0] == '/') {
+        return true;
+    }
+
+    if (builtin.os.tag == .windows) {
+        return path.len >= 3 and
+            std.ascii.isAlphabetic(path[0]) and
+            path[1] == ':' and
+            isSep(path[2]);
+    }
+
+    return false;
+}
+
+/// `isFilesystemRoot` tells whether the path *is* a root: `/` on POSIX,
+/// a bare drive (`C:` or `C:\`) on Windows.
+fn isFilesystemRoot(path: []const u8) bool {
+    if (std.mem.eql(u8, path, "/")) {
+        return true;
+    }
+
+    if (builtin.os.tag == .windows) {
+        if (path.len < 2 or path[1] != ':') {
+            return false;
+        }
+        return path.len == 2 or isSep(path[2]);
+    }
+
+    return false;
+}
+
 /// `containsEmptyComponent` tells whether a path repeats a slash or ends
 /// with one.
 fn containsEmptyComponent(path: []const u8) bool {
@@ -259,34 +322,50 @@ fn containsEmptyComponent(path: []const u8) bool {
         rest = after;
     }
 
+    if (builtin.os.tag == .windows) {
+        // The same test for the backslash shape.
+        rest = path;
+
+        while (std.mem.findScalar(u8, rest, '\\')) |slash| {
+            const after = rest[slash + 1 ..];
+            if (after.len == 0 or after[0] == '\\' or after[0] == '/') {
+                return true;
+            }
+            rest = after;
+        }
+    }
+
     return false;
 }
 
 /// `containsComponent` tells whether `component` is one of the path's
 /// components.
 fn containsComponent(path: []const u8, component: []const u8) bool {
-    var rest = path;
+    var start: usize = 0;
 
-    while (std.mem.findScalar(u8, rest, '/')) |slash| {
-        if (std.mem.eql(u8, rest[0..slash], component)) {
-            return true;
+    for (path, 0..) |byte, index| {
+        if (isSep(byte)) {
+            if (std.mem.eql(u8, path[start..index], component)) {
+                return true;
+            }
+            start = index + 1;
         }
-        rest = rest[slash + 1 ..];
     }
 
-    return std.mem.eql(u8, rest, component);
+    return std.mem.eql(u8, path[start..], component);
 }
 
 /// `componentStartsWith` tells whether `path` is `prefix` or starts with it
-/// at a component boundary: `/a/b` starts with `/a`, and `/a/bc` doesn't.
+/// at a component boundary: `/a/b` starts with `/a`, and `/a/bc` doesn't —
+/// whatever separator the platform writes.
 fn componentStartsWith(path: []const u8, prefix: []const u8) bool {
     if (!std.mem.startsWith(u8, path, prefix)) {
         return false;
     }
 
     return path.len == prefix.len or
-        prefix[prefix.len - 1] == '/' or
-        path[prefix.len] == '/';
+        isSep(prefix[prefix.len - 1]) or
+        isSep(path[prefix.len]);
 }
 
 /// `MoveError` says why trash or a permanent deletion stopped.
@@ -894,6 +973,33 @@ test "guards refuse the root, outside paths and dirty paths" {
     defer allocator.free(clean);
     try writeFixture(setup.root, "project/file.txt", "data");
     try testing.expect(guard.check(clean, true, false) == null);
+}
+
+test "windows shapes: drive paths pass, climbs and roots refuse" {
+    // The helpers are compiled per platform; this exercises the shape
+    // Windows writes. On POSIX the drive-letter shapes are not absolute,
+    // so the test only means something where they can occur.
+    if (builtin.os.tag != .windows) {
+        return error.SkipZigTest;
+    }
+
+    try testing.expect(pathIsAbsolute("C:\\Users\\you\\thing"));
+    try testing.expect(pathIsAbsolute("C:/Users/you/thing"));
+    try testing.expect(!pathIsAbsolute("relative\\path"));
+    try testing.expect(!pathIsAbsolute("C:relative\\path"));
+
+    try testing.expect(isFilesystemRoot("C:"));
+    try testing.expect(isFilesystemRoot("C:\\"));
+    try testing.expect(!isFilesystemRoot("C:\\Users"));
+
+    try testing.expect(containsComponent("C:\\Users\\..\\x", ".."));
+    try testing.expect(containsComponent("C:\\Users\\.\\x", "."));
+    try testing.expect(!containsComponent("C:\\Users\\x", ".."));
+    try testing.expect(containsEmptyComponent("C:\\Users\\\\x"));
+    try testing.expect(containsEmptyComponent("C:\\Users\\x\\"));
+
+    try testing.expect(componentStartsWith("C:\\Windows\\System32", "C:\\Windows"));
+    try testing.expect(!componentStartsWith("C:\\WindowsExtras", "C:\\Windows"));
 }
 
 test "guards refuse home, its holders and system trees in both directions" {

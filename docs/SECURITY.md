@@ -23,17 +23,19 @@ protect against.
 Checked first, checked again at the moment of removal, and unreachable
 by any policy, config, or command-line flag:
 
-- the filesystem root and everything holding it
+- the filesystem root — `/` on POSIX, a bare drive (`C:`) on Windows —
+  and everything holding it
 - your home directory and everything holding it
 - the scanned root (browser removal), so a scan can never erase itself
-- system trees: `/proc`, `/sys`, `/dev`, `/usr`, `/nix/store`, `/etc`,
-  Homebrew's cellar, `C:\Windows`, `Program Files`, `ProgramData`,
-  and their per-OS kin
+- system trees, in both directions (deleting inside one *or* deleting
+  a folder that holds one): `/proc`, `/sys`, `/dev`, `/usr`, `/etc`,
+  `/nix/store`, `/snap`, Homebrew's cellar on Linux and macOS;
+  `C:\Windows`, `Program Files`, `ProgramData` on Windows
 - any path a disk or bind mount is mounted inside — a mount point goes
   to the trash, what the mount holds does not
-- dirty paths: anything containing `..`, an empty component, or a
-  trailing separator; paths are canonicalized and re-identified on the
-  disk before anything moves
+- dirty paths: anything containing `..` or `.`, or an empty component
+  (repeated or trailing separators), in either separator shape; paths
+  are canonicalized and re-identified on the disk before anything moves
 
 Above the path guards sits the data layer in classify.zig
 (`neverTouch`): stores that are *yours*, not the system's, but that no
@@ -117,6 +119,11 @@ Honesty, because a safety document that oversells is a hazard:
   a clean runs may race a candidate that its probe passed a moment
   earlier. Caches are chosen for regenerability precisely because the
   worst case there is a rebuild, not a loss.
+- **The Windows port is compile-verified, not field-tested.** The
+  guards accept drive-letter paths and refuse the Windows system trees,
+  and every platform file builds clean — but this fork has not yet run
+  its removal paths on a real Windows machine. Treat the Windows
+  removal story as new until it has been exercised there.
 
 ## Testing the dangerous parts
 

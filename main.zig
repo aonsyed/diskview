@@ -371,14 +371,16 @@ const help_text = std.fmt.comptimePrint(
     \\                        auto-cleanable (caches, build output, logs,
     \\                        dependency stores) under the policy file.
     \\                        Flags: --root DIR, --policy FILE, --tags a,b,
-    \\                        --min-age 7d, --json, --yes, --permanent.
+    \\                        --min-age 7d, --json, --yes, --permanent,
+    \\                        --dry-run (plan only, even after --yes).
     \\                        Prints the plan and asks by default; --yes
     \\                        executes; without --yes on a non-terminal it
     \\                        refuses.
     \\  rm PATH...            Remove the named paths. Guards and deny rules
     \\                        still apply. Trash by default, --permanent
-    \\                        for real deletion; asks unless --yes, and
-    \\                        refuses without --yes on a non-terminal.
+    \\                        for real deletion, --trash to say so
+    \\                        explicitly; asks unless --yes, and refuses
+    \\                        without --yes on a non-terminal.
     \\  history [ROOT]        Size of ROOT over time, from the history log.
     \\                        Flags: --json, --spark, --last N.
     \\  config                Where config, policy, history and snapshots
