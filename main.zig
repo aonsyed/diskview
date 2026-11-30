@@ -5344,6 +5344,16 @@ fn effectivePolicy(
         };
 
         if (floor_policy) |f| {
+            // The floor is only as good as its permissions: one that
+            // others can edit is a deny list anyone can empty.
+            if (platform.fileIsShared(floor) orelse false) {
+                if (settings.security_safe_perms) {
+                    printToStderr("diskview: the policy floor {s} is writable by group or others; " ++ verb ++ " refuses to run\n", .{floor});
+                    std.process.exit(1);
+                }
+                printToStderr("diskview: warning: the policy floor {s} is writable by group or others — anyone on this machine can edit it\n", .{floor});
+            }
+
             return .{
                 .policy = try config.mergeFloors(arena, user, f),
                 .path = policy_path,
@@ -5888,14 +5898,18 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
     applyClassifyNames(arena, &settings);
 
-    const mode: config.CleanMode = if (permanent) .permanent else settings.clean_mode;
-
     const effective = try effectivePolicy(arena, paths, policy_arg, &settings, "clean");
     const policy = effective.policy;
     const policy_path = effective.path;
 
+    // How to remove: --permanent wins, then a policy file that says
+    // permanent (a deliberate line in a file someone reviewed), then
+    // the config's mode, then trash.
+    const policy_permanent = policy.mode == .permanent;
+    const mode: config.CleanMode = if (permanent or policy_permanent) .permanent else settings.clean_mode;
+
     const home = homeDirectory(init) orelse "/tmp";
-    const scan_root = root_arg orelse home;
+    const scan_root = root_arg orelse settings.scan_root orelse home;
     const root_path = platform.realPath(arena, scan_root) catch |err| switch (err) {
         error.FileNotFound => exitWithError("can't clean {s}: it doesn't exist", .{scan_root}),
         else => exitWithError("can't clean {s}: {t}", .{ scan_root, err }),
@@ -5981,7 +5995,7 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
         writeCleanPlanFile(arena, plan_out, root_path, unixSeconds(), hash_hex, mode, candidates.items) catch |err| {
             exitWithError("can't write the plan {s}: {t}", .{ plan_out, err });
         };
-        printToStderr("diskview: plan with {d} candidate(s) written to {s}\n", .{ candidates.items.len, plan_out });
+        printToStderr("diskview: plan with {d} {s} written to {s}\n", .{ candidates.items.len, plural(candidates.items.len, "candidate"), plan_out });
         printToStderr("diskview: review it, then run: diskview clean --execute {s} --yes\n", .{plan_out});
         return;
     }
@@ -6066,7 +6080,7 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     // deliberate line in the config file (mode = permanent), or this
     // run's explicit --force-permanent; a terminal still asks.
     if (mode == .permanent and yes and !platform.stdinIsTty() and
-        settings.clean_mode != .permanent and !force_permanent)
+        settings.clean_mode != .permanent and !policy_permanent and !force_permanent)
     {
         exitWithError("refusing --permanent --yes unattended: set [clean] mode = permanent in the config file, or pass --force-permanent", .{});
     }
@@ -6818,8 +6832,10 @@ fn cmdReport(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []c
     }
 
     const paths = try pathSetFor(arena, init);
+    const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
+    applyClassifyNames(arena, &settings);
     const home = homeDirectory(init) orelse "/tmp";
-    const scan_root = root_arg orelse home;
+    const scan_root = root_arg orelse settings.scan_root orelse home;
     const root_path = platform.realPath(arena, scan_root) catch |err| switch (err) {
         error.FileNotFound => exitWithError("can't report {s}: it doesn't exist", .{scan_root}),
         else => exitWithError("can't report {s}: {t}", .{ scan_root, err }),

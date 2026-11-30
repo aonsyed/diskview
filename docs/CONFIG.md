@@ -1,188 +1,240 @@
 # Configuration and policy
 
-Two files teach diskview what to do. Both are line-based, both are
-hand-parsed (the binary carries no TOML or JSON parser), and both are
-yours: nothing writes them but you.
+Two files, both optional, both line-based, both yours — nothing writes
+them but you.
 
-    ~/.config/diskview/config.conf    settings — how every part behaves
-    ~/.config/diskview/policy.conf    policy   — what clean may touch
+    ~/.config/diskview/config.conf    settings: how every part behaves
+    ~/.config/diskview/policy.conf    policy:   what clean may touch
 
-Linux and macOS honor the XDG variables (`XDG_CONFIG_HOME`,
-`XDG_STATE_HOME`, `XDG_CACHE_HOME`). On Windows the files live in
-`%APPDATA%\diskview`, with history and locks in `%LOCALAPPDATA%\diskview`.
-`diskview config` prints where everything landed on your machine plus
-the effective settings; `diskview config --check` names every key the
-parser would ignore, so a typo'd `rotaton-mb` stops being silent.
+Where they live:
 
-## Precedence
+| | Linux, macOS | Windows |
+| --- | --- | --- |
+| settings, policy | `$XDG_CONFIG_HOME/diskview` (default `~/.config/diskview`) | `%APPDATA%\diskview` |
+| snapshots | `$XDG_CACHE_HOME/diskview` (default `~/.cache/diskview`) | `%LOCALAPPDATA%\diskview` |
+| history, lock | `$XDG_STATE_HOME/diskview` (default `~/.local/state/diskview`) | `%LOCALAPPDATA%\diskview` |
+| admin floor | `/etc/diskview/policy.deny` | `%PROGRAMDATA%\diskview\policy.deny` |
 
-One rule, everywhere: **command line > config file > built-in default.**
-A flag always wins over the file; the file always wins over the default.
+`diskview config` prints where they landed on your machine and what is
+in effect; `diskview config --check` names every settings key the parser
+would ignore, so a typo'd `rotaton-mb` stops being silent.
 
-## config.conf
+## One rule
 
-    [scan]
-    root = /var                     # what a bare `diskview` scans
-    threads = 8                     # scanner threads; unset = all cores
-    skip = /var/lib/docker/**       # folders shown but never read
-    skip = /proc/**                 # repeatable
-    max-depth = 64                  # deeper folders are shown as skipped
-    incremental = true              # reuse unchanged subtrees on a full scan
+**A flag beats the file; the file beats the built-in default.** Every
+scan and server flag has a config key with the same meaning.
 
-    [server]
-    port = 8093
-    read-only = false
-    allow-host = disk.example.com   # repeatable; see Remote access
+## Both files' shape
 
-    [clean]
-    mode = trash                    # trash | permanent
-    min-age = 7d                    # the general age gate
-    max-fraction = 25               # refuse a plan taking more than this % of a tree ≥ 1 GiB; 0 disables
+`#` and `;` start comments. The settings file uses `[section]` headers
+and `key = value`; the policy file uses one directive per line. In the
+settings file, a malformed value fails the *whole* file — defaults
+apply and the reason goes to stderr — because a typo should never
+half-apply. A policy file that doesn't parse stops `clean` and `rm`
+outright.
 
-    [ages]                          # per-tag gates; min-age is the fallback
-    cache = 30d
-    logs = 14d
-    deps = 90d
+---
 
-    [classify]                      # tag folder names by hand; repeatable
-    cache = mycache, scratch
-    build = out
+## config.conf, every key
 
-    [history]
-    enabled = true
-    rotation-mb = 5
+```conf
+[scan]
+root = /var                     # what a bare `diskview`, report, clean scan
+threads = 8                     # scanner threads; unset = one per logical CPU
+skip = /var/lib/docker/**       # folders shown but never read
+skip = /proc/**                 # repeatable
+max-depth = 64                  # deeper folders are shown, not read; 0 = no limit
+incremental = true              # reuse unchanged subtrees on a full scan
 
-    [security]
-    require-safe-policy-perms = false   # true: refuse a group/world-writable policy
+[server]
+port = 8093
+read-only = false               # removal off everywhere while true
+allow-host = disk.example.com   # repeatable; see Remote access in --help
 
-`#` and `;` start comments. `skip`, `allow-host` and every `[classify]`
-key are repeatable; every other key may appear once. Unknown keys are
-ignored (and named by `config --check`). A malformed *value* fails the
-whole file: defaults apply and the reason goes to stderr — a typo
-should never half-apply.
+[clean]
+mode = trash                    # trash | permanent
+min-age = 7d                    # the general age gate, in days
+max-fraction = 25               # refuse a plan taking more than this % of a tree ≥ 1 GiB; 0 disables
 
-### Ages
+[ages]                          # per-kind age gates; a set one overrides min-age
+cache = 30d
+logs = 14d
+deps = 90d
 
-A candidate whose newest write anywhere inside is younger than its gate
-stays — one recent file keeps its whole folder. `--min-age 30d` on the
-command line overrides every gate for one run. `[ages]` keys are the
-tag names: `cache build logs deps trash models code docs media git`.
+[classify]                      # tag folder names by hand; repeatable
+cache = mycache, scratch
+build = out
 
-### What "incremental" means
+[history]
+enabled = true
+rotation-mb = 5                 # the log rotates to history.jsonl.1 past this
 
-A full scan of a folder whose device, inode and write time match the
-last scan's snapshot copies the measured subtree instead of reading
-it. On an unchanged tree that is one entry per folder. Write times
-have one-second resolution, so a folder written in the same second as
-the snapshot was taken is always read; nothing is reused on a stale
-guess.
+[security]
+require-safe-policy-perms = false   # true: refuse a policy file others can write
+```
 
-## policy.conf — the grammar
+### [scan]
+
+| key | default | |
+| --- | --- | --- |
+| `root` | the platform's root | what `diskview`, `report` and `clean` scan when `--root` is absent |
+| `threads` | one per logical CPU | scanner threads |
+| `skip` | none | path globs for folders to prune; repeatable. Shown in the treemap as "on the skip list, not scanned" |
+| `max-depth` | no limit | levels below the root to read; deeper folders are shown as skipped |
+| `incremental` | off | a full scan reuses the measured subtree of any folder whose identity and write time match the last snapshot |
+| `io-uring` | — | accepted and ignored; the ring reader was removed (see the README) |
+
+`incremental` is what makes a nightly scan of an unchanged disk take
+seconds. It never reuses a folder written in the same second as the
+snapshot was taken — write times have one-second resolution — so nothing
+is reused on a stale guess.
+
+### [server]
+
+| key | default | |
+| --- | --- | --- |
+| `port` | 8093 | listened on at 127.0.0.1 only |
+| `read-only` | off | the page can look, never delete; `clean` and `rm` refuse |
+| `allow-host` | none | extra host names to answer to; repeatable |
+
+### [clean]
+
+| key | default | |
+| --- | --- | --- |
+| `mode` | `trash` | `trash` or `permanent` |
+| `min-age` | 0 | the general age gate for candidates, in days |
+| `max-fraction` | 25 | the blast-radius bar, as a percent of the scanned tree; applies to trees of 1 GiB and up |
+
+### [ages]
+
+One key per kind — `cache`, `build`, `logs`, `deps`, `trash`, `models`,
+`code`, `docs`, `media`, `git`, `other` — with an age in days. A gate
+of 0 (or no entry) falls back to `[clean] min-age`.
+
+**The age gate for a candidate, in order:** `--min-age` on the command
+line; `min-age` in the policy file; the kind's `[ages]` entry; `[clean]
+min-age`. A candidate whose *newest* write anywhere inside is younger
+than its gate stays — one recent file keeps its whole folder — and a
+folder with no date at all is not provably old, so it stays too.
+
+### [classify]
+
+Tags exact folder names by hand: the key is a kind, the value a
+comma-separated list of names. A user tag wins over the built-in
+tables. Unknown kinds fail the file.
+
+Two conventions work without any configuration: a folder carrying a
+`CACHEDIR.TAG` file is a cache whatever its name, and a folder named
+`build`, `target`, `dist` or `_build` is build output only beside a
+project manifest (`Cargo.toml`, `package.json`, `go.mod`, `Makefile`,
+`CMakeLists.txt`, …). The full table of kinds is in
+[USAGE.md](USAGE.md#report-where-the-space-is-by-kind).
+
+### [history]
+
+| key | default | |
+| --- | --- | --- |
+| `enabled` | true | append a line per scan and per cleanup |
+| `rotation-mb` | 5 | soft limit; the log moves to `history.jsonl.1` past it |
+
+### [security]
+
+| key | default | |
+| --- | --- | --- |
+| `require-safe-policy-perms` | false | refuse to run when the policy file is writable by group or others; off, it warns |
+
+---
+
+## policy.conf
 
 One directive per line:
 
-    # What an unattended clean may take.
-    allow tag cache,build
+```conf
+# What an unattended clean may take.
+allow tag cache,build
 
-    # Folders a human decided are fair game.
-    allow path ~/scratch/tmp/**
+# Folders a human decided are fair game.
+allow path ~/scratch/tmp/**
 
-    # Refusals. Deny wins over allow, always, everywhere.
-    deny path ~/.cache/huggingface/**
-    deny tag models
+# Refusals. Deny wins over allow, always, everywhere.
+deny path ~/.ollama/**
+deny tag models
 
-    # Only take things nobody has written for at least a week.
-    min-age 7d
+# Only take things nobody has written to for at least a week.
+min-age 7d
 
-    # How to remove: trash (default) or permanent.
-    mode trash
+# How to remove.
+mode trash
+```
+
+| directive | |
+| --- | --- |
+| `allow tag A,B` | candidates of these kinds |
+| `allow path GLOB` | candidates whose path matches |
+| `deny tag A` | never these kinds |
+| `deny path GLOB` | never these paths |
+| `min-age Nd` | the age gate for every candidate |
+| `mode trash\|permanent` | how `clean` removes |
 
 ### Rules
 
-- **`allow tag` / `deny tag`** match classification tags. `cache`,
-  `build`, `logs` and `deps` are auto-cleanable; `models`, `code`,
-  `docs`, `media`, `git`, `trash` and `other` are report-only — clean
-  never takes them on its own. `diskview report` shows what got tagged
-  what on your tree.
-- **`allow path` / `deny path`** match the whole path against a glob:
-  `*` stays within one folder, `**` crosses folders, `?` is one
-  character. `dir/**` also matches `dir` itself.
-- **`~` expands** to the home directory. Nothing else does — policy
+- **Kinds** are the ten from `report`. `cache`, `build`, `logs` and
+  `deps` are the only ones `clean` can ever take; `allow tag models`
+  changes nothing, because the other kinds are never candidates — and
+  the stores that matter most, model weights among them, are on the
+  hardcoded never-touch list besides.
+- **Globs** match the whole path: `*` stays within one folder, `**`
+  crosses folders, `?` is one character. `dir/**` also matches `dir`
+  itself, and never `dir2`.
+- **`~` expands** to the home directory. Nothing else does: policy
   files never read environment variables, so no hijacked `SOME_HOME`
   can bend a rule toward a protected path.
-- **Deny wins.** Always, over every allow rule.
-- **No policy file** means the built-in default: `allow tag cache,build`.
+- **Deny wins.** Over every allow rule, in both files.
+- **No policy file** means the built-in default, `allow tag cache,build`.
   An *empty* file allows nothing.
-- **`min-age`** in the policy and `[clean] min-age` do the same job;
-  `[ages]` refines it per tag.
+- **`mode permanent`** in a policy file counts as the deliberate line
+  that unattended `--permanent --yes` requires.
 
-### The admin floor
+`min-age` and `mode` may appear in the policy or in the config; the
+policy's are the ones a reviewed plan carries.
 
-`/etc/diskview/policy.deny` (`%PROGRAMDATA%\diskview\policy.deny` on
-Windows) holds **deny rules only**. They layer under every user's
-policy for `clean`, `rm` and `explain` alike: what the floor denies, no
-user rule can reach. An `allow` in the floor refuses every removal
-command on the machine — the floor can never become a backdoor. Only an
-administrator can write it; `diskview config` reports when one is
-present.
+### Checking a policy
 
-## Checking a policy before you trust it
+```sh
+$ diskview policy validate
+~/.config/diskview/policy.conf: OK — 2 allow tags, 0 allow paths, 0 deny tags, 1 deny paths, mode trash, min age 7d
+```
 
-    $ diskview policy validate ~/.config/diskview/policy.conf
-    /home/you/.config/diskview/policy.conf: OK — 2 allow tags, 1 allow paths, 2 deny tags, 0 deny paths, mode trash, min age 7d
+`policy validate FILE` checks any other file the same way. Exit 0
+parses; exit 1 refuses — and while the real policy file doesn't parse,
+so does every removal command on the machine.
 
-Exit 0 parses, 1 refuses. A policy that fails to parse makes `clean`
-refuse to run entirely — fail closed.
+---
 
-    $ diskview explain ~/.cache/npm ~/.ollama ~/projects/app/build
-    /home/you/.cache/npm
-      on disk:    folder, 412.0 MiB
-      tag:        cache (named by ".npm"), auto-cleanable
-      never-touch: no
-      guard:      no objection
-      policy:     allowed (tag cache is in the allow rules)
-      owner:      no known app owns this path
-      verdict:    a candidate — diskview clean --yes would remove it
+## The admin floor
 
-`explain` is how a policy author debugs: one path, no scan, every
-layer's verdict, and what `clean --yes` would do.
+`/etc/diskview/policy.deny` is an administrator's file, readable by
+everyone and writable only by root, holding **deny rules only**:
 
-## Trying it without trusting it
+```conf
+deny path /var/lib/docker/**
+deny path /etc/**
+deny tag models
+```
 
-    diskview clean --json                  # the plan as JSON, changes nothing
-    diskview clean                         # the plan, asks [y/N] on a terminal
-    diskview clean --yes                   # executes (refuses on non-tty without it)
-    diskview clean --yes --dry-run         # plan only, however far the flags go
-    diskview clean --plan-out plan.json    # phase one: write the plan
-    diskview clean --execute plan.json --yes   # phase two: run exactly that
+It layers under every user's policy, for `clean`, `rm` and `explain`
+alike: what the floor denies, no user rule can reach. Any `allow` line
+in it — or any other directive — refuses every removal command on the
+machine, so the floor can never become a backdoor. `diskview config`
+reports when a floor is present and how many rules it holds.
 
-`--execute` refuses if the policy file changed since the plan was
-written (the plan carries its hash) or if the root differs, and skips
-any plan path that is no longer a candidate. The plan is a limit, never
-an override.
+Without the file, nothing changes: there is no floor unless an
+administrator writes one.
 
-### The two refusals a plan can earn
+## rm and the policy
 
-- **Blast radius.** A plan that would take more than `[clean]
-  max-fraction` (default 25%) of a tree of 1 GiB or more refuses. A
-  policy that matched too much is not a cleanup. Trees under 1 GiB are
-  exempt; `--allow-fraction N` raises the bar for one run.
-- **Permanent, unattended.** `--permanent --yes` with no terminal
-  takes a deliberate `[clean] mode = permanent` in the file, or this
-  run's `--force-permanent`. A terminal still asks.
-
-## rm
-
-`diskview rm PATH...` is its own allow — a human named the path — but
-the guard, the deny rules and the admin floor all still stop it, and
-without `--yes` on a non-terminal it refuses. Trash by default;
-`--permanent` for real deletion, `--trash` to say so out loud.
-
-## Classifying your own folders
-
-`[classify]` tags exact folder names with a tag of the ten above. A
-folder carrying a `CACHEDIR.TAG` file is a cleanup candidate whatever
-its name. And a generically named build folder — `build`, `target`,
-`dist`, `_build` — counts as build output only beside a project
-manifest (`Cargo.toml`, `package.json`, `go.mod`, `Makefile`, …); a
-folder that merely shares the name stays.
+`diskview rm PATH...` doesn't need an allow — naming a path is its own
+— but `deny` rules and the floor still stop it, as do the hardcoded
+refusals. `min-age` and `mode` in the policy apply to `clean` only;
+`rm` takes `--permanent` or `--trash` on the line and `[clean] mode`
+otherwise.

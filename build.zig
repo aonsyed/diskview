@@ -14,7 +14,7 @@
 const std = @import("std");
 
 /// The release binary was 166 KiB (x86-64 Linux, Zig 0.16) when this limit
-/// was set upstream. This fork's is 345 KiB on aarch64 Linux and 377 KiB
+/// was set upstream. This fork's is 351 KiB on aarch64 Linux and 383 KiB
 /// on x86-64 Linux with everything it adds: removal, classification,
 /// configuration and policy, report, explain, the two-phase plan, the
 /// admin floor, incremental rescans, the hash-chained history and the
