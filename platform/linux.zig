@@ -580,6 +580,39 @@ pub fn openAppend(path: [*:0]const u8) error{OpenFailed}!i32 {
 
 /// `nodeName` is the machine's hostname, from uname's nodename field,
 /// into the caller's buffer; null when the kernel won't say.
+const TCGETS: u32 = 0x5401;
+
+/// `stdinIsTty` tells whether standard input is a terminal, which is
+/// how `rm` decides whether it may ask for confirmation.
+pub fn stdinIsTty() bool {
+    return linux.ioctl(0, @intCast(TCGETS), 0) == 0;
+}
+
+/// `readStdinLine` reads one line from standard input (without the
+/// newline) into the caller's buffer; EOF or a full buffer ends it.
+pub fn readStdinLine(buffer: []u8) ?[]const u8 {
+    var read_total: usize = 0;
+
+    while (read_total < buffer.len) {
+        const n = std.posix.read(0, buffer[read_total..]) catch {
+            return null;
+        };
+
+        if (n == 0) {
+            break;
+        }
+
+        if (std.mem.indexOfScalar(u8, buffer[read_total .. read_total + n], '\n')) |at| {
+            read_total += at;
+            break;
+        }
+
+        read_total += n;
+    }
+
+    return std.mem.trim(u8, buffer[0..read_total], " \t\r");
+}
+
 pub fn nodeName(buffer: []u8) ?[]const u8 {
     var uts: linux.utsname = undefined;
 

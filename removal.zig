@@ -162,6 +162,48 @@ pub const Guard = struct {
         return null;
     }
 
+    /// `checkAnywhere` is the CLI deletion guard: everything `check`
+    /// refuses — dirty paths, filesystem root, home (both directions),
+    /// system trees (both directions), mount points — minus the
+    /// under-the-scanned-root rule, because an explicit command-line
+    /// path is its own scope. Fail-closed as ever.
+    pub fn checkAnywhere(
+        guard: *const Guard,
+        path: []const u8,
+        is_directory: bool,
+        holds_mount_point: bool,
+    ) ?Refusal {
+        if (!std.mem.startsWith(u8, path, "/") or
+            containsComponent(path, "..") or
+            containsComponent(path, ".") or
+            containsEmptyComponent(path))
+        {
+            return .not_a_clean_path;
+        }
+
+        if (std.mem.eql(u8, path, "/")) {
+            return .the_filesystem_root;
+        }
+
+        if (guard.home_path) |home| {
+            if (componentStartsWith(home, path)) {
+                return .holds_home_or_is_home;
+            }
+        }
+
+        for (guard.system_trees) |tree| {
+            if (componentStartsWith(path, tree) or componentStartsWith(tree, path)) {
+                return .system_tree;
+            }
+        }
+
+        if (is_directory and holds_mount_point) {
+            return .holds_a_mount_point;
+        }
+
+        return null;
+    }
+
     /// `Identity` is a file by its filesystem and number, as the scan saw
     /// it.
     pub const Identity = struct {

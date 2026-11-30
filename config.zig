@@ -251,16 +251,28 @@ pub const Policy = struct {
     /// Hard refusals (removal.zig's Guard) sit above this and are checked
     /// elsewhere; deny always wins here.
     pub fn decides(p: *const Policy, path: []const u8, tag: []const u8) bool {
+        return !p.denies(path, tag) and p.allows(path, tag);
+    }
+
+    /// `denies` is the deny half alone: a path-glob or tag match in a
+    /// deny rule. `diskview rm` uses this — an explicit rm is its own
+    /// allow, only a blacklist stops it.
+    pub fn denies(p: *const Policy, path: []const u8, tag: []const u8) bool {
         for (p.deny_paths) |pattern| {
             if (matchGlob(pattern, path)) {
-                return false;
+                return true;
             }
         }
         for (p.deny_tags) |deny_tag| {
             if (std.mem.eql(u8, deny_tag, tag)) {
-                return false;
+                return true;
             }
         }
+        return false;
+    }
+
+    /// `allows` is the allow half alone.
+    pub fn allows(p: *const Policy, path: []const u8, tag: []const u8) bool {
         for (p.allow_paths) |pattern| {
             if (matchGlob(pattern, path)) {
                 return true;
@@ -380,6 +392,12 @@ pub fn parsePolicy(allocator: std.mem.Allocator, contents: []const u8, home: []c
 /// path, so `~/.cache/**` allows everything under the cache and nothing
 /// beside it.
 pub fn matchGlob(pattern: []const u8, path: []const u8) bool {
+    // `dir/**` also matches `dir` itself: the `/` before `**` is
+    // optional when the path stops at the parent.
+    if (std.mem.startsWith(u8, pattern, "/**") and path.len == 0) {
+        return true;
+    }
+
     return globHere(pattern, path);
 }
 
@@ -390,6 +408,12 @@ fn globHere(pattern: []const u8, path: []const u8) bool {
     while (true) {
         if (p.len == 0) {
             return s.len == 0;
+        }
+
+        // `dir/**` covers `dir` itself: a `/` followed by `**` at the
+        // end of the pattern matches the end of the path.
+        if (std.mem.startsWith(u8, p, "/**")) {
+            return true;
         }
 
         if (std.mem.startsWith(u8, p, "**")) {

@@ -798,6 +798,39 @@ pub fn openAppend(path: [*:0]const u8) error{OpenFailed}!i32 {
     return fd;
 }
 
+extern "c" fn isatty(fd: c_int) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, nbyte: c_ulong) c_long;
+
+/// `stdinIsTty` tells whether standard input is a terminal.
+pub fn stdinIsTty() bool {
+    return isatty(0) != 0;
+}
+
+/// `readStdinLine` reads one line from standard input (without the
+/// newline) into the caller's buffer; EOF or a full buffer ends it.
+pub fn readStdinLine(buffer: []u8) ?[]const u8 {
+    var read_total: usize = 0;
+
+    while (read_total < buffer.len) {
+        const n = read(0, buffer[read_total..].ptr, buffer.len - read_total);
+
+        if (n <= 0) {
+            break;
+        }
+
+        const count: usize = @intCast(n);
+
+        if (std.mem.indexOfScalar(u8, buffer[read_total .. read_total + count], '\n')) |at| {
+            read_total += at;
+            break;
+        }
+
+        read_total += count;
+    }
+
+    return std.mem.trim(u8, buffer[0..read_total], " \t\r");
+}
+
 extern "c" fn gethostname(name: [*]u8, namelen: c_int) c_int;
 
 /// `nodeName` is the machine's hostname into the caller's buffer; null

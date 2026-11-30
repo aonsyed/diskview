@@ -150,10 +150,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return cmdPolicy(arena, init, args[2..]);
         }
 
-        if (std.mem.eql(u8, subcommand, "clean") or std.mem.eql(u8, subcommand, "rm")) {
-            // M3/M5 wire these; the dispatch exists so the shape of the
-            // CLI is stable from now on.
-            exitWithError("'{s}' is not implemented in this build yet", .{subcommand});
+        if (std.mem.eql(u8, subcommand, "rm")) {
+            return cmdRm(arena, init, args[2..]);
+        }
+
+        if (std.mem.eql(u8, subcommand, "clean")) {
+            // M5 wires the policy engine; the dispatch keeps the CLI
+            // shape stable from now on.
+            exitWithError("'clean' lands with the policy engine; it is not in this build yet", .{});
         }
     }
 
@@ -4504,6 +4508,251 @@ const LinkedFiles = struct {
 // root's path.
 
 const snapshot_magic = "diskview snapshot 6\n";
+
+// ─── rm ───────────────────────────────────────────────────────────────────
+
+fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
+    var yes = false;
+    var permanent = false;
+    var paths_list: std.ArrayList([]const u8) = .empty;
+
+    var index: usize = 0;
+
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+
+        if (std.mem.eql(u8, arg, "--yes") or std.mem.eql(u8, arg, "-y")) {
+            yes = true;
+        } else if (std.mem.eql(u8, arg, "--permanent")) {
+            permanent = true;
+        } else if (std.mem.eql(u8, arg, "--trash")) {
+            permanent = false;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            exitWithError("unknown rm flag '{s}'", .{arg});
+        } else {
+            try paths_list.append(arena, arg);
+        }
+    }
+
+    if (paths_list.items.len == 0) {
+        exitWithError("usage: diskview rm [--yes] [--permanent] PATH...", .{});
+    }
+
+    const paths = try pathSetFor(arena, init);
+    const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
+    const mode: config.CleanMode = if (permanent) .permanent else settings.clean_mode;
+
+    // The deny half of the policy applies to `rm` too: a path the policy
+    // blacklists never goes, whatever the command line says.
+    const policy_path = try paths.policy_file(arena);
+    const policy: ?config.Policy = blk: {
+        const loaded = config.Policy.load(arena, policy_path, paths.home) catch |err| switch (err) {
+            error.OpenFailed => null,
+            error.BadConfig => {
+                printToStderr("diskview: policy {s} is invalid; refusing to delete\n", .{policy_path});
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+        break :blk loaded;
+    };
+
+    // One guard for the whole batch: root "/" makes Guard.check's
+    // under-root rule pass-through (checkAnywhere did the real
+    // refusals), while its trash-dir resolution and mount stay honest.
+    const mount_status = platform.statPath("/") orelse {
+        exitWithError("can't stat the filesystem root", .{});
+    };
+    const guard = try arena.create(removal.Guard);
+    guard.* = .{
+        .root_path = "/",
+        .home_path = homeDirectory(init),
+        .mount = platform.Mount.of(mount_status),
+    };
+
+    // ── Check everything before touching anything ──
+
+    const Candidate = struct {
+        original: []const u8,
+        resolved: [:0]const u8,
+        is_dir: bool,
+        size: u64,
+        refusal: ?removal.Refusal,
+        blacklisted: bool,
+    };
+
+    var candidates: std.ArrayList(Candidate) = .empty;
+
+    for (paths_list.items) |raw| {
+        var candidate: Candidate = .{
+            .original = raw,
+            .resolved = "",
+            .is_dir = false,
+            .size = 0,
+            .refusal = null,
+            .blacklisted = false,
+        };
+
+        const resolved = platform.realPath(arena, raw) catch |err| switch (err) {
+            error.FileNotFound => {
+                candidate.refusal = .gone_from_disk;
+                try candidates.append(arena, candidate);
+                continue;
+            },
+            else => {
+                exitWithError("can't resolve {s}: {t}", .{ raw, err });
+            },
+        };
+        candidate.resolved = resolved;
+
+        const status = platform.statPath(resolved) orelse {
+            candidate.refusal = .gone_from_disk;
+            try candidates.append(arena, candidate);
+            continue;
+        };
+        candidate.is_dir = status.is_folder;
+        candidate.size = status.size;
+
+        if (guard.checkAnywhere(resolved, status.is_folder, false)) |refusal| {
+            candidate.refusal = refusal;
+        }
+
+        if (classify.neverTouch(resolved)) {
+            candidate.refusal = .system_tree; // reported as a protected store
+        }
+
+        if (policy) |p| {
+            // For rm, only the deny half of the policy matters: the
+            // command is its own allow.
+            if (p.denies(resolved, "")) {
+                candidate.blacklisted = true;
+                candidate.refusal = .system_tree;
+            }
+        }
+
+        try candidates.append(arena, candidate);
+    }
+
+    var refused: usize = 0;
+    var total: u64 = 0;
+
+    for (candidates.items) |candidate| {
+        if (candidate.refusal != null or candidate.blacklisted) {
+            refused += 1;
+            const reason = if (candidate.blacklisted)
+                "blacklisted by policy"
+            else
+                (candidate.refusal.?).text();
+            printToStderr("diskview: refusing {s}: {s}\n", .{ candidate.original, reason });
+        } else {
+            total += candidate.size;
+        }
+    }
+
+    if (refused == candidates.items.len) {
+        printToStderr("diskview: nothing to delete\n", .{});
+        std.process.exit(1);
+    }
+
+    // ── Confirm ──
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const out = &body.writer;
+
+    try out.print("{d} path(s), ", .{candidates.items.len - refused});
+    try humanSizeInto(out, total);
+    try out.writeAll(":\n");
+
+    for (candidates.items) |candidate| {
+        if (candidate.refusal != null or candidate.blacklisted) {
+            continue;
+        }
+        try out.writeAll("  ");
+        try out.writeAll(candidate.original);
+        try out.writeAll("  (");
+        try humanSizeInto(out, candidate.size);
+        try out.writeAll(")\n");
+    }
+
+    try out.print("  mode: {s}\n", .{@tagName(mode)});
+    try writeAll(1, body.written());
+
+    if (!yes) {
+        if (!platform.stdinIsTty()) {
+            printToStderr("diskview: refusing to delete without --yes when standard input is not a terminal\n", .{});
+            std.process.exit(2);
+        }
+
+        try writeAll(1, "Proceed? [y/N] ");
+        var answer_buf: [64]u8 = undefined;
+        const answer = platform.readStdinLine(&answer_buf) orelse "";
+        const confirmed = std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
+
+        if (!confirmed) {
+            printToStderr("diskview: aborted\n", .{});
+            std.process.exit(1);
+        }
+    }
+
+    // ── Execute ──
+
+    var ok_count: u64 = 0;
+    var freed: u64 = 0;
+    var failures: usize = 0;
+    const verb: []const u8 = if (mode == .permanent) "deleted" else "trashed";
+
+    for (candidates.items) |candidate| {
+        if (candidate.refusal != null or candidate.blacklisted) {
+            continue;
+        }
+
+        var refusal: ?removal.Refusal = null;
+
+        if (mode == .permanent) {
+            removal.deletePermanently(arena, guard, candidate.resolved, &refusal) catch {};
+        } else {
+            _ = removal.moveToTrash(arena, guard, candidate.resolved, &refusal) catch {};
+        }
+
+        const outcome_ok = refusal == null;
+
+        if (outcome_ok) {
+            ok_count += 1;
+            freed += candidate.size;
+            printToStderr("diskview: {s} {s}\n", .{ candidate.original, verb });
+        } else {
+            failures += 1;
+            const reason = refusal.?.text();
+            printToStderr("diskview: FAILED {s}: {s}\n", .{ candidate.original, reason });
+        }
+    }
+
+    if (ok_count > 0) {
+        var host_buf: [256]u8 = undefined;
+        const host = platform.nodeName(&host_buf) orelse "";
+        const state_file = try paths.history_file(arena);
+
+        history_mod.appendEvent(
+            state_file,
+            settings.history_rotation_bytes,
+            .{
+                .ts = unixSeconds(),
+                .host = host,
+                .event = "rm",
+                .root = paths_list.items[0],
+                .mode = @tagName(mode),
+                .count = ok_count,
+                .bytes_freed = freed,
+            },
+        ) catch {};
+
+        printToStderr("diskview: {s} {d} path(s), {d} freed\n", .{ verb, ok_count, freed });
+    }
+
+    if (failures > 0 or refused > 0) {
+        std.process.exit(1);
+    }
+}
 
 // ─── Subcommands ──────────────────────────────────────────────────────────
 //

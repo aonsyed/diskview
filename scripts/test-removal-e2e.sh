@@ -115,6 +115,56 @@ if "$bin" clean --yes > /dev/null 2>&1; then
     exit 1
 fi
 
+# ── rm: The CLI Delete Command ──
+#
+# trash by default, --permanent for real deletion, --yes to skip the
+# prompt (mandatory when stdin is not a terminal), guards and policy
+# denies applied before anything moves.
+
+rm_target="$root/cli-rm"; mkdir -p "$rm_target"; echo bye > "$rm_target/data.txt"
+rm_keep="$root/cli-keep"; mkdir -p "$rm_keep"; echo stay > "$rm_keep/keep.txt"
+
+# Non-interactive without --yes must refuse.
+if printf '' | "$bin" rm "$rm_target" > /dev/null 2>&1; then
+    echo "e2e: rm without --yes on non-tty should refuse" >&2
+    exit 1
+fi
+
+# Guards: the home directory is never rm-able.
+if "$bin" rm --yes "$HOME" > /dev/null 2>&1; then
+    echo "e2e: rm of the home folder should refuse" >&2
+    exit 1
+fi
+
+# A deny rule wins even over rm --yes.
+mkdir -p "$HOME/.config/diskview"
+printf 'deny path %s/**\n' "$rm_keep" > "$HOME/.config/diskview/policy.conf"
+if "$bin" rm --yes "$rm_keep" > /dev/null 2>&1; then
+    echo "e2e: rm of a policy-denied path should refuse" >&2
+    exit 1
+fi
+rm -f "$HOME/.config/diskview/policy.conf"
+
+# The real thing: trash by default.
+if ! "$bin" rm --yes "$rm_target" > /dev/null 2>&1; then
+    echo "e2e: rm --yes failed" >&2
+    exit 1
+fi
+if [ -e "$rm_target" ]; then
+    echo "e2e: rm --yes left the target in place" >&2
+    exit 1
+fi
+
+# And permanent deletion.
+if ! "$bin" rm --yes --permanent "$rm_keep" > /dev/null 2>&1; then
+    echo "e2e: rm --permanent failed" >&2
+    exit 1
+fi
+if [ -e "$rm_keep" ]; then
+    echo "e2e: rm --permanent left the target in place" >&2
+    exit 1
+fi
+
 # ── A Request Without The Token Refuses ──
 
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${base}/api/remove" \

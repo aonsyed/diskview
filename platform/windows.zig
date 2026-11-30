@@ -810,6 +810,59 @@ pub fn openAppend(path: [*:0]const u8) error{OpenFailed}!i32 {
     return @bitCast(@as(u32, @truncate(@intFromPtr(handle))));
 }
 
+extern "kernel32" fn GetStdHandle(handle_type: DWORD) HANDLE;
+
+extern "kernel32" fn ReadConsoleInputFile(
+    handle: HANDLE,
+    bytes: [*]u8,
+    length: DWORD,
+    read: *DWORD,
+) BOOL;
+
+const std_input_handle: DWORD = @bitCast(@as(u32, 0xFFFF_FFD6));
+const invalid_console: DWORD = @bitCast(@as(u32, 6));
+
+extern "kernel32" fn GetConsoleMode(handle: HANDLE, mode: *DWORD) BOOL;
+
+
+
+/// `stdinIsTty` tells whether standard input is a console.
+pub fn stdinIsTty() bool {
+    const handle = GetStdHandle(std_input_handle);
+
+    if (handle == invalid_handle or @intFromPtr(handle) == invalid_console) {
+        return false;
+    }
+
+    var mode: DWORD = 0;
+
+    return GetConsoleMode(handle, &mode) != 0;
+}
+
+/// `readStdinLine` reads one line from standard input (without the
+/// newline) into the caller's buffer; EOF or a full buffer ends it.
+pub fn readStdinLine(buffer: []u8) ?[]const u8 {
+    const handle = GetStdHandle(std_input_handle);
+    var read_total: usize = 0;
+
+    while (read_total < buffer.len) {
+        var n: DWORD = 0;
+
+        if (ReadFile(handle, buffer[read_total..].ptr, @intCast(buffer.len - read_total), &n, null) == 0 or n == 0) {
+            break;
+        }
+
+        if (std.mem.indexOfScalar(u8, buffer[read_total .. read_total + n], '\n')) |at| {
+            read_total += at;
+            break;
+        }
+
+        read_total += n;
+    }
+
+    return std.mem.trim(u8, buffer[0..read_total], " \t\r");
+}
+
 extern "kernel32" fn GetComputerNameW(name: [*]u16, size: *DWORD) BOOL;
 
 /// `nodeName` is the machine's NetBIOS hostname into the caller's
