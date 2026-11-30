@@ -108,13 +108,6 @@ if "$bin" policy validate "$HOME/policy-bad.conf" > /dev/null 2>&1; then
     exit 1
 fi
 
-# The clean/rm commands exist in the dispatch but land with the cleanup
-# milestone; they must refuse with a clear message and nonzero exit.
-if "$bin" clean --yes > /dev/null 2>&1; then
-    echo "e2e: clean stub should not succeed" >&2
-    exit 1
-fi
-
 # ── rm: The CLI Delete Command ──
 #
 # trash by default, --permanent for real deletion, --yes to skip the
@@ -164,6 +157,66 @@ if [ -e "$rm_keep" ]; then
     echo "e2e: rm --permanent left the target in place" >&2
     exit 1
 fi
+
+# ── clean: The Policy-Driven Cleanup ──
+
+# clean without --yes on non-tty refuses.
+if "$bin" clean --root /tmp/dv-clean-fixture > /dev/null 2>&1; then
+    echo "e2e: clean without --yes on non-tty should refuse" >&2
+    exit 1
+fi
+
+# clean --yes with default policy (cache/build tags): the fixture has a
+# directory named Caches which gets the cache tag. The .ollama directory
+# is a model store and never cleanable. src is code, not auto-cleanable.
+dv_clean_fixture="/tmp/dv-clean-fixture"
+rm -rf "$dv_clean_fixture"
+mkdir -p "$dv_clean_fixture/Caches/Chrome" "$dv_clean_fixture/.ollama/models" "$dv_clean_fixture/src" "$dv_clean_fixture/keep"
+echo cache > "$dv_clean_fixture/Caches/Chrome/data"
+echo model > "$dv_clean_fixture/.ollama/models/llm"
+echo code > "$dv_clean_fixture/src/main.rs"
+echo keep > "$dv_clean_fixture/keep/important"
+
+# Dry-run (default without --yes on tty would ask; use --json to check)
+clean_json=$("$bin" clean --json --root "$dv_clean_fixture" 2>/dev/null | grep -c '"path"')
+if [ "$clean_json" -lt 1 ]; then
+    echo "e2e: clean --json should have at least one candidate" >&2
+    exit 1
+fi
+
+# With --yes: Caches is cleaned, .ollama/src/keep are not.
+if ! "$bin" clean --yes --root "$dv_clean_fixture" > /dev/null 2>&1; then
+    echo "e2e: clean --yes failed" >&2
+    exit 1
+fi
+
+if [ -e "$dv_clean_fixture/Caches" ]; then
+    echo "e2e: clean should have removed Caches" >&2
+    exit 1
+fi
+
+if [ ! -e "$dv_clean_fixture/.ollama/models/llm" ]; then
+    echo "e2e: clean must not remove model stores" >&2
+    exit 1
+fi
+
+if [ ! -e "$dv_clean_fixture/src/main.rs" ]; then
+    echo "e2e: clean must not remove source code" >&2
+    exit 1
+fi
+
+if [ ! -e "$dv_clean_fixture/keep/important" ]; then
+    echo "e2e: clean must not remove non-tagged dirs" >&2
+    exit 1
+fi
+
+# History has a clean event.
+if ! "$bin" history --json "$dv_clean_fixture" | grep -q '"event":"clean"'; then
+    echo "e2e: clean should have recorded an audit event" >&2
+    exit 1
+fi
+
+rm -rf "$dv_clean_fixture"
 
 # ── A Request Without The Token Refuses ──
 

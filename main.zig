@@ -77,6 +77,7 @@ const removal = @import("removal.zig");
 const config = @import("config.zig");
 const history_mod = @import("history.zig");
 const classify = @import("classify.zig");
+const probe = @import("probe.zig");
 
 /// Resolved once in `main` and read everywhere: where this machine keeps
 /// diskview's cache, config and state. Null until then.
@@ -155,9 +156,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
 
         if (std.mem.eql(u8, subcommand, "clean")) {
-            // M5 wires the policy engine; the dispatch keeps the CLI
-            // shape stable from now on.
-            exitWithError("'clean' lands with the policy engine; it is not in this build yet", .{});
+            return cmdClean(arena, init, args[2..]);
         }
     }
 
@@ -4901,6 +4900,316 @@ fn classifyTree(tree: *Tree) void {
             };
         }
     }
+}
+
+// ─── clean ────────────────────────────────────────────────────────────────
+
+const CleanCandidate = struct {
+    path: []const u8,
+    bytes: u64,
+    tag: classify.Tag,
+    owner_busy: bool,
+    rule: []const u8,
+};
+
+fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
+    var yes = false;
+    var permanent = false;
+    var as_json = false;
+    var root_arg: ?[]const u8 = null;
+    var policy_arg: ?[]const u8 = null;
+    var tags_filter: ?[]const u8 = null;
+    var min_age_arg: ?[]const u8 = null;
+    var index: usize = 0;
+
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (std.mem.eql(u8, arg, "--yes") or std.mem.eql(u8, arg, "-y")) { yes = true; }
+        else if (std.mem.eql(u8, arg, "--dry-run")) { yes = false; }
+        else if (std.mem.eql(u8, arg, "--json")) { as_json = true; }
+        else if (std.mem.eql(u8, arg, "--permanent")) { permanent = true; }
+        else if (std.mem.eql(u8, arg, "--root")) { index += 1; root_arg = args[index]; }
+        else if (std.mem.eql(u8, arg, "--policy")) { index += 1; policy_arg = args[index]; }
+        else if (std.mem.eql(u8, arg, "--tags")) { index += 1; tags_filter = args[index]; }
+        else if (std.mem.eql(u8, arg, "--min-age")) { index += 1; min_age_arg = args[index]; }
+        else { exitWithError("unknown clean flag '{s}'", .{arg}); }
+    }
+
+    const paths = try pathSetFor(arena, init);
+    const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
+
+    const mode: config.CleanMode = if (permanent) .permanent else settings.clean_mode;
+
+    const policy_path = if (policy_arg) |pa| try arena.dupeZ(u8, pa) else try paths.policy_file(arena);
+    const policy = config.Policy.load(arena, policy_path, paths.home) catch |err| switch (err) {
+        error.OpenFailed => config.Policy{ .allow_tags = &.{ "cache", "build" } },
+        error.BadConfig => {
+            printToStderr("diskview: policy {s} is invalid; clean refuses to run\n", .{policy_path});
+            std.process.exit(1);
+        },
+        else => return err,
+    };
+
+    const home = homeDirectory(init) orelse "/tmp";
+    const scan_root = root_arg orelse home;
+    const root_path = platform.realPath(arena, scan_root) catch |err| switch (err) {
+        error.FileNotFound => exitWithError("can't clean {s}: it doesn't exist", .{scan_root}),
+        else => exitWithError("can't clean {s}: {t}", .{ scan_root, err }),
+    };
+
+    if (!isDirOnDisk(root_path)) {
+        exitWithError("can't clean {s}: it isn't a folder", .{root_path});
+    }
+
+    // The lock keeps two runs — two crons, a cron and a manual run —
+    // from interleaving. It is taken after every plain usage error has
+    // been answered: std.process.exit skips the cleanup defer, so a run
+    // that dies after taking the lock would hold it forever if the file
+    // were created earlier. The pid inside lets the next run take the
+    // lock over when its owner is gone.
+    const lock_path = try paths.lock_file(arena);
+    try createParentFolders(lock_path);
+    const lock_fd = acquireCleanLock(lock_path) catch {
+        printToStderr("diskview: another clean is already running (lock: {s})\n", .{lock_path});
+        std.process.exit(1);
+    };
+    defer {
+        platform.close(lock_fd);
+        _ = platform.removeFile(lock_path);
+    }
+
+    var pid_buf: [16]u8 = undefined;
+    const pid_text = std.fmt.bufPrint(&pid_buf, "{d}\n", .{platform.processId()}) catch unreachable;
+    _ = platform.write(lock_fd, pid_text) catch {};
+
+    const scan_started = monotonicMs();
+    const snapshot_path = try snapshotPath(arena, paths.cache_dir, root_path);
+    const gpa = std.heap.smp_allocator;
+    const tree = try Tree.create(gpa, root_path, snapshot_path, platform.defaultWorkersCount());
+    try tree.createEmptyRoot();
+
+    const memory = tree.memories.items[0];
+    const is_complete = runScan(tree, memory.root, null, root_path, memory, true, null);
+
+    if (!is_complete) {
+        platform.close(lock_fd);
+        _ = platform.removeFile(lock_path);
+        exitWithError("the scan was interrupted", .{});
+    }
+
+    saveSnapshot(tree) catch {};
+    classifyTree(tree);
+
+    const elapsed_ms = monotonicMs() - scan_started;
+
+    var candidates: std.ArrayList(CleanCandidate) = .empty;
+    var builder = CandidateBuilder{ .arena = arena, .root_path = root_path };
+    const root = tree.root.load(.acquire);
+    try builder.discover(root, &policy, tags_filter, min_age_arg, &candidates);
+
+    if (as_json) {
+        var body: std.Io.Writer.Allocating = .init(arena);
+        const w = &body.writer;
+        try w.print("{{\"root\":", .{});
+        try writeJsonString(w, root_path);
+        try w.print(",\"elapsed_ms\":{d},\"candidates\":[", .{elapsed_ms});
+        for (candidates.items, 0..) |candidate, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeAll("{\"path\":");
+            try writeJsonString(w, candidate.path);
+            try w.print(",\"bytes\":{d},\"tag\":", .{candidate.bytes});
+            try writeJsonString(w, candidate.tag.name());
+            try w.print(",\"owner_busy\":{},\"rule\":", .{candidate.owner_busy});
+            try writeJsonString(w, candidate.rule);
+            try w.writeAll("}");
+        }
+        try w.writeAll("]}\n");
+        try writeAll(1, body.written());
+        return;
+    }
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const out = &body.writer;
+    var total: u64 = 0;
+    var busy_count: usize = 0;
+
+    try out.print("clean {s}\n", .{root_path});
+    try out.print("  scan: {d} ms\n\n", .{elapsed_ms});
+    try out.print("  mode: {s}\n\n", .{@tagName(mode)});
+
+    if (candidates.items.len == 0) {
+        try out.writeAll("  nothing to clean\n");
+        try writeAll(1, body.written());
+        return;
+    }
+
+    for (candidates.items) |candidate| {
+        if (candidate.owner_busy) {
+            busy_count += 1;
+            try out.print("  SKIP (running) {s}\n", .{candidate.path});
+        } else {
+            total += candidate.bytes;
+            try out.writeAll("  ");
+            try humanSizeInto(out, candidate.bytes);
+            try out.print("  [{s}] {s}\n", .{ candidate.tag.name(), candidate.path });
+        }
+    }
+
+    try out.print("\n  {d} candidates, ", .{candidates.items.len});
+    try humanSizeInto(out, total);
+    try out.writeAll(" reclaimable");
+    if (busy_count > 0) try out.print(", {d} skipped (running)", .{busy_count});
+    try out.writeAll("\n\n");
+
+    if (!yes) {
+        if (platform.stdinIsTty()) {
+            try out.writeAll("Proceed? [y/N] ");
+            try writeAll(1, body.written());
+            var answer_buf: [64]u8 = undefined;
+            const answer = platform.readStdinLine(&answer_buf) orelse "";
+            const confirmed = std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
+            if (!confirmed) {
+                printToStderr("diskview: aborted\n", .{});
+                return;
+            }
+        } else {
+            printToStderr("diskview: refusing to clean without --yes on non-tty (pass --yes to confirm)\n", .{});
+            platform.close(lock_fd);
+            _ = platform.removeFile(lock_path);
+            std.process.exit(2);
+        }
+    }
+
+    const guard = try arena.create(removal.Guard);
+    guard.* = .{
+        .root_path = "/",
+        .home_path = homeDirectory(init),
+        .mount = platform.Mount.of(platform.statPath("/") orelse {
+            exitWithError("can't stat the filesystem root", .{});
+        }),
+    };
+
+    var ok_count: u64 = 0;
+    var freed: u64 = 0;
+    var failures: usize = 0;
+    const verb: []const u8 = if (mode == .permanent) "deleted" else "trashed";
+
+    for (candidates.items) |candidate| {
+        if (candidate.owner_busy) continue;
+        const candidate_z = try arena.dupeZ(u8, candidate.path);
+        var refusal: ?removal.Refusal = null;
+
+        if (mode == .permanent) {
+            removal.deletePermanently(arena, guard, candidate_z, &refusal) catch {};
+        } else {
+            _ = removal.moveToTrash(arena, guard, candidate_z, &refusal) catch {};
+        }
+
+        if (refusal == null) {
+            ok_count += 1;
+            freed += candidate.bytes;
+            printToStderr("diskview: {s} {s}\n", .{ candidate.path, verb });
+        } else {
+            failures += 1;
+            printToStderr("diskview: FAILED {s}: {s}\n", .{ candidate.path, refusal.?.text() });
+        }
+    }
+
+    var host_buf: [256]u8 = undefined;
+    const host = platform.nodeName(&host_buf) orelse "";
+    const state_file = try paths.history_file(arena);
+
+    history_mod.appendEvent(state_file, settings.history_rotation_bytes, .{
+        .ts = unixSeconds(), .host = host, .event = "clean", .root = root_path,
+        .mode = @tagName(mode), .count = ok_count, .bytes_freed = freed,
+    }) catch {};
+
+    printToStderr("diskview: {s} {d} path(s), {d} freed\n", .{ verb, ok_count, freed });
+
+    if (failures > 0) std.process.exit(1);
+}
+
+/// `acquireCleanLock` creates the clean lock file, refusing when another
+/// run holds it — unless what holds it is dead: a lock file whose pid
+/// names no living process was left by a crashed run and is taken over.
+/// A lock can leak despite the ordering above (a kill -9 mid-scan), so
+/// the takeover is what keeps one bad run from blocking every later one.
+fn acquireCleanLock(lock_path: [*:0]const u8) error{ Locked }!i32 {
+    const first = platform.createFile(lock_path) catch {
+        if (!cleanLockIsStale(lock_path)) return error.Locked;
+        _ = platform.removeFile(lock_path);
+        return platform.createFile(lock_path) catch error.Locked;
+    };
+    return first;
+}
+
+fn cleanLockIsStale(lock_path: [*:0]const u8) bool {
+    const contents = platform.mapFile(lock_path) catch return false;
+    defer platform.unmapFile(contents);
+    const pid = std.fmt.parseInt(i32, std.mem.trim(u8, contents, " \n\r\t"), 10) catch return false;
+    if (pid <= 0) return false; // Not a pid ours: not provably stale.
+    return !platform.pidAlive(pid);
+}
+
+const CandidateBuilder = struct {
+    arena: std.mem.Allocator,
+    root_path: []const u8,
+
+    const Frame = struct { node: *Node, path: []const u8, tag: classify.Tag };
+
+    fn discover(
+        builder: *CandidateBuilder,
+        root: *Node,
+        policy: *const config.Policy,
+        tags_filter: ?[]const u8,
+        min_age_arg: ?[]const u8,
+        candidates: *std.ArrayList(CleanCandidate),
+    ) !void {
+        _ = min_age_arg;
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(std.heap.page_allocator);
+        const root_tag = classify.Tag.other;
+        stack.append(std.heap.page_allocator, .{ .node = root, .path = builder.root_path, .tag = root_tag }) catch return;
+
+        while (stack.pop()) |frame| {
+            const kind = frame.node.kind.load(.monotonic);
+            if (kind != .directory) continue;
+
+            const tag = classify.Tag.fromInt(frame.node.tag);
+
+            if (frame.node != root) {
+                const never = classify.neverTouch(frame.path);
+                const tags_match = if (tags_filter) |tf| tagsContain(tf, tag.name()) else true;
+
+                if (!never and tag.auto_cleanable() and tags_match and policy.allows(frame.path, tag.name())) {
+                    const owner = probe.ownerFor(builder.arena, frame.path) catch null;
+                    const busy = if (owner) |o| probe.ownerBusy(o) else false;
+
+                    try candidates.append(builder.arena, .{
+                        .path = try builder.arena.dupe(u8, frame.path),
+                        .bytes = frame.node.bytes.load(.monotonic),
+                        .tag = tag, .owner_busy = busy,
+                        .rule = try std.fmt.allocPrint(builder.arena, "tag:{s}", .{tag.name()}),
+                    });
+                    continue;
+                }
+            }
+
+            var iterator = frame.node.children();
+            while (iterator.next()) |child| {
+                const child_path = try std.fmt.allocPrint(builder.arena, "{s}/{s}", .{ frame.path, child.name() });
+                stack.append(std.heap.page_allocator, .{ .node = child, .path = child_path, .tag = classify.Tag.fromInt(child.tag) }) catch return;
+            }
+        }
+    }
+};
+
+fn tagsContain(tags_value: []const u8, tag_name: []const u8) bool {
+    var tags = std.mem.tokenizeScalar(u8, tags_value, ',');
+    while (tags.next()) |tag| {
+        if (std.mem.eql(u8, std.mem.trim(u8, tag, " \t"), tag_name)) return true;
+    }
+    return false;
 }
 
 fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {

@@ -911,7 +911,7 @@ pub fn ownerRunning(allocator: std.mem.Allocator, names: []const []const u8) ?bo
         return null;
     }
 
-    defer _ = CloseHandleFn(snapshot);
+    defer _ = CloseHandle(snapshot);
 
     var entry: PROCESSENTRY32W = undefined;
     entry.size = @sizeOf(PROCESSENTRY32W);
@@ -946,7 +946,7 @@ pub fn ownerRunning(allocator: std.mem.Allocator, names: []const []const u8) ?bo
                         continue;
                     }
 
-                    defer _ = CloseHandleFn(proc_handle);
+                    defer _ = CloseHandle(proc_handle);
 
                     var wide_path: [2048]u16 = undefined;
                     var path_len: DWORD = wide_path.len;
@@ -1039,6 +1039,28 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
         return error.CreateFolderFailed;
     }
 }
+
+/// `pidAlive` tells whether a process with the given id is still
+/// running — the stale-lockfile test: the clean lock names its owner,
+/// and a dead owner's lock may be taken over. A SYNCHRONIZE handle that
+/// times out rather than signals means alive; one that can't be opened
+/// means gone (or invisible, which for a lock test is treated the
+/// same: the lock yields).
+pub fn pidAlive(pid: i32) bool {
+    const handle = kernel32_open_process(synchronize_access, 0, @intCast(pid));
+
+    if (handle == invalid_handle or @intFromPtr(handle) == 0) {
+        return false;
+    }
+
+    defer _ = CloseHandle(handle);
+    return WaitForSingleObject(handle, 0) == wait_timeout;
+}
+
+const synchronize_access: DWORD = 0x00100000;
+const wait_timeout: DWORD = 258; // WAIT_TIMEOUT
+
+extern "kernel32" fn WaitForSingleObject(handle: HANDLE, milliseconds: DWORD) DWORD;
 
 pub fn removeFile(path: [*:0]const u8) bool {
     var wide_buffer: [path_max]u16 = undefined;

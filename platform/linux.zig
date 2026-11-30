@@ -644,69 +644,97 @@ pub fn nodeName(buffer: []u8) ?[]const u8 {
 pub fn ownerRunning(allocator: std.mem.Allocator, names: []const []const u8) ?bool {
     _ = allocator;
 
-    var proc_dir = std.fs.openDirAbsolute("/proc", .{ .iterate = true }) catch {
-        return null;
-    };
-    defer proc_dir.close();
-
+    var dirent_buf: [4096]u8 align(8) = undefined;
     var name_buf: [256]u8 = undefined;
     var exe_buf: [path_max]u8 = undefined;
 
-    var iterator = proc_dir.iterate();
+    const proc_open_rc = linux.openat(linux.AT.FDCWD, "/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
 
-    while (iterator.next() catch null) |entry| {
-        // Only numeric directory names are processes.
-        const pid = std.fmt.parseInt(u32, entry.name, 10) catch {
-            continue;
-        };
-        _ = pid;
+    if (linux.errno(proc_open_rc) != .SUCCESS) {
+        return null;
+    }
 
-        // comm: the process name without parameters.
-        const comm_path = std.fmt.allocPrintSentinel(
-            std.heap.page_allocator,
-            "/proc/{s}/comm",
-            .{entry.name},
-            0,
-        ) catch {
-            return null;
-        };
-        defer std.heap.page_allocator.free(comm_path);
+    const proc_fd: i32 = @intCast(proc_open_rc);
+    defer close(proc_fd);
 
-        if (readSmallFile(comm_path, &name_buf)) |comm| {
-            const trimmed = std.mem.trimRight(u8, comm, " \n");
+    // Read /proc entries with getdents64 in batches.
+    while (true) {
+        const n = linux.getdents64(proc_fd, &dirent_buf, dirent_buf.len);
 
-            for (names) |name| {
-                if (std.mem.eql(u8, trimmed, name)) {
-                    return true;
-                }
-
-                // Prefix match for `electron[0-9]*` style patterns.
-                if (name.len > 0 and name[name.len - 1] == '*' and
-                    std.mem.startsWith(u8, trimmed, name[0 .. name.len - 1]))
-                {
-                    return true;
-                }
-            }
+        if (linux.errno(n) != .SUCCESS or n == 0) {
+            break;
         }
 
-        // exe: the resolved executable path.
-        const exe_path = std.fmt.allocPrintSentinel(
-            std.heap.page_allocator,
-            "/proc/{s}/exe",
-            .{entry.name},
-            0,
-        ) catch {
-            return null;
-        };
-        defer std.heap.page_allocator.free(exe_path);
+        var offset: usize = 0;
+        const size: usize = @intCast(n);
 
-        if (readLink(exe_path, &exe_buf)) |exe| {
-            for (names) |name| {
-                // `path:` prefix matches against the full executable path.
-                if (std.mem.startsWith(u8, name, "path:")) {
-                    const wanted = name[5..];
-                    if (std.mem.eql(u8, exe, wanted) or std.mem.endsWith(u8, exe, wanted)) {
+        while (offset < size) {
+            const entry: *align(1) const linux.dirent64 = @ptrCast(&dirent_buf[offset]);
+
+            const name_offset = offset + @offsetOf(linux.dirent64, "name");
+            const name_z: [*:0]const u8 = @ptrCast(&dirent_buf[name_offset]);
+
+            offset += entry.reclen;
+
+            const entry_name = std.mem.span(name_z);
+
+            // Only numeric directory names are processes.
+            _ = std.fmt.parseInt(u32, entry_name, 10) catch {
+                continue;
+            };
+
+            const pid_fd = linux.openat(proc_fd, name_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+
+            if (linux.errno(pid_fd) != .SUCCESS) {
+                continue;
+            }
+
+            _ = linux.close(@intCast(pid_fd));
+
+            // comm: the process name without parameters.
+            const comm_z = std.fmt.allocPrintSentinel(
+                std.heap.page_allocator,
+                "/proc/{s}/comm",
+                .{entry_name},
+                0,
+            ) catch continue;
+            defer std.heap.page_allocator.free(comm_z);
+
+            if (readSmallFile(comm_z, &name_buf)) |comm_raw| {
+                // `comm` ends with a newline; find the content before it.
+                const trimmed_end = std.mem.indexOfScalar(u8, comm_raw, '\n') orelse comm_raw.len;
+                const trimmed = comm_raw[0..trimmed_end];
+
+                for (names) |name| {
+                    if (std.mem.eql(u8, trimmed, name)) {
                         return true;
+                    }
+
+                    // Prefix match for `electron[0-9]*` style patterns.
+                    if (name.len > 0 and name[name.len - 1] == '*' and
+                        std.mem.startsWith(u8, trimmed, name[0 .. name.len - 1]))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            // exe: the resolved executable path.
+            const exe_z = std.fmt.allocPrintSentinel(
+                std.heap.page_allocator,
+                "/proc/{s}/exe",
+                .{entry_name},
+                0,
+            ) catch continue;
+            defer std.heap.page_allocator.free(exe_z);
+
+            if (readLink(exe_z, &exe_buf)) |exe| {
+                for (names) |name| {
+                    if (std.mem.startsWith(u8, name, "path:")) {
+                        const wanted = name[5..];
+                        if (std.mem.eql(u8, exe, wanted) or std.mem.endsWith(u8, exe, wanted)) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -720,13 +748,17 @@ pub fn ownerRunning(allocator: std.mem.Allocator, names: []const []const u8) ?bo
 /// trying to open it with an exclusive flock. A lock that can't be
 /// flocked is held; a lock that can, or that doesn't exist, isn't.
 pub fn lockHeld(path: [*:0]const u8) bool {
-    const fd = linux.openat(linux.AT.FDCWD, path, .{
+    const open_rc = linux.openat(linux.AT.FDCWD, path, .{
         .ACCMODE = .RDONLY,
         .CLOEXEC = true,
-    }, 0) catch {
+    }, 0);
+
+    if (linux.errno(open_rc) != .SUCCESS) {
         return false; // No file: no lock.
-    };
-    defer linux.close(fd);
+    }
+
+    const fd: i32 = @intCast(open_rc);
+    defer _ = linux.close(fd);
 
     // LOCK_EX | LOCK_NB: grabs the lock or fails immediately.
     const LOCK_EX: u32 = 2;
@@ -737,17 +769,22 @@ pub fn lockHeld(path: [*:0]const u8) bool {
         .start = 0,
         .len = 0,
         .pid = 0,
+        ._unused = {},
     };
 
-    const rc = linux.fcntl(fd, linux.F.SETLK, @intFromPtr(&flock));
+    const rc = linux.fcntl(@intCast(fd), linux.F.SETLK, @intFromPtr(&flock));
     return linux.errno(rc) != .SUCCESS; // Can't grab = held by someone.
 }
 
 fn readSmallFile(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
-    const fd = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0) catch {
+    const open_rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0);
+
+    if (linux.errno(open_rc) != .SUCCESS) {
         return null;
-    };
-    defer linux.close(fd);
+    }
+
+    const fd: i32 = @intCast(open_rc);
+    defer _ = linux.close(fd);
 
     const n = linux.read(fd, buffer.ptr, buffer.len);
 
@@ -755,13 +792,15 @@ fn readSmallFile(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
         return null;
     }
 
-    return buffer[0..n];
+    return buffer[0..@intCast(n)];
 }
 
 fn readLink(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
-    const n = linux.readlinkat(linux.AT.FDCWD, path, buffer);
+    const n = linux.readlinkat(linux.AT.FDCWD, path, buffer.ptr, buffer.len);
 
-    if (linux.E.init(n) != .SUCCESS or n <= 0) {
+    // readlinkat returns the byte count as usize, or -errno cast to
+    // usize on failure (very large value).
+    if (n == 0 or n > buffer.len) {
         return null;
     }
 
@@ -775,6 +814,16 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
         .SUCCESS, .EXIST => {},
         else => return error.CreateFolderFailed,
     }
+}
+
+/// `pidAlive` tells whether a process with the given id exists — the
+/// stale-lockfile test: the clean lock names its owner, and a dead
+/// owner's lock may be taken over. EPERM means the process exists but
+/// belongs to someone else, which counts as alive.
+pub fn pidAlive(pid: i32) bool {
+    const rc = linux.syscall2(.kill, @intCast(pid), 0); // signal 0: existence probe
+    const err = linux.errno(rc);
+    return err == .SUCCESS or err == .PERM;
 }
 
 /// `removeFile` unlinks the file or symbolic link at `path`, and tells

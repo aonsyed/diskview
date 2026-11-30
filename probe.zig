@@ -33,7 +33,7 @@ pub const Owner = struct {
 /// candidate. Unknown is never safe.
 pub fn ownerBusy(owner: Owner) bool {
     if (owner.process_names.len > 0) {
-        const running = platform.ownerRunning(owner.process_names) orelse {
+        const running = platform.ownerRunning(std.heap.page_allocator, owner.process_names) orelse {
             return true; // Unknown: never safe.
         };
 
@@ -106,9 +106,9 @@ pub fn ownerFor(allocator: std.mem.Allocator, path: []const u8) !?Owner {
             {
                 // Firefox's lock file: parent.lock inside the profile.
                 if (std.mem.eql(u8, owner.name, "firefox")) {
-                    return .{ .processes = owner.processes };
+                    return Owner{ .process_names = owner.processes };
                 }
-                return .{ .processes = owner.processes };
+                return Owner{ .process_names = owner.processes };
             }
         }
     }

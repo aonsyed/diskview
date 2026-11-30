@@ -904,11 +904,13 @@ pub fn ownerRunning(allocator: std.mem.Allocator, names: []const []const u8) ?bo
 /// `lockHeld` tells whether a lock file is held by any process, by
 /// trying to flock it exclusively.
 pub fn lockHeld(path: [*:0]const u8) bool {
-    const fd = c.open(path, .{ .ACCMODE = .RDONLY }, 0) catch {
-        return false;
-    };
+    const fd = c.open(path, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
 
-    defer c.close(fd);
+    if (fd < 0) {
+        return false;
+    }
+
+    defer _ = c.close(fd);
 
     return c.flock(fd, lock_ex | lock_nb) != 0;
 }
@@ -942,6 +944,17 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
         .EXIST => {},
         else => return error.CreateFolderFailed,
     }
+}
+
+/// `pidAlive` tells whether a process with the given id exists — the
+/// stale-lockfile test: the clean lock names its owner, and a dead
+/// owner's lock may be taken over. EPERM means the process exists but
+/// belongs to someone else, which counts as alive.
+extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+
+pub fn pidAlive(pid: i32) bool {
+    if (kill(pid, 0) == 0) return true;
+    return lastError() == .PERM;
 }
 
 /// `removeFile` unlinks the file or symbolic link at `path`, and tells
