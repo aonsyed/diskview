@@ -949,9 +949,12 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
 /// `fileIsShared` tells whether a file is writable by group or others
 /// — a policy anyone else on the machine could edit. Null when the
 /// file can't be read.
+const system_stat: *const fn ([*:0]const u8, *c.Stat) callconv(.c) c_int =
+    @extern(*const fn ([*:0]const u8, *c.Stat) callconv(.c) c_int, .{ .name = "stat" });
+
 pub fn fileIsShared(path: [*:0]const u8) ?bool {
     var status: c.Stat = undefined;
-    if (c.stat(path, &status) != 0) {
+    if (system_stat(path, &status) != 0) {
         return null;
     }
     return (status.mode & 0o022) != 0;
