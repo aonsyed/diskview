@@ -367,15 +367,24 @@ const help_text = std.fmt.comptimePrint(
     \\
     \\Subcommands:
     \\
+    \\  clean                 Policy-driven cleanup of what classifies as
+    \\                        auto-cleanable (caches, build output, logs,
+    \\                        dependency stores) under the policy file.
+    \\                        Flags: --root DIR, --policy FILE, --tags a,b,
+    \\                        --min-age 7d, --json, --yes, --permanent.
+    \\                        Prints the plan and asks by default; --yes
+    \\                        executes; without --yes on a non-terminal it
+    \\                        refuses.
+    \\  rm PATH...            Remove the named paths. Guards and deny rules
+    \\                        still apply. Trash by default, --permanent
+    \\                        for real deletion; asks unless --yes, and
+    \\                        refuses without --yes on a non-terminal.
     \\  history [ROOT]        Size of ROOT over time, from the history log.
     \\                        Flags: --json, --spark, --last N.
     \\  config                Where config, policy, history and snapshots
     \\                        live on this machine, plus current settings.
     \\  policy validate [F]   Check a policy file parses. Default: the
     \\                        config folder's policy.conf.
-    \\  clean                 Policy-driven cleanup. Lands with the
-    \\                        cleanup milestone.
-    \\  rm PATH...            Same, for ad-hoc paths.
     \\
     \\Flags:
     \\
@@ -5005,7 +5014,19 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     var candidates: std.ArrayList(CleanCandidate) = .empty;
     var builder = CandidateBuilder{ .arena = arena, .root_path = root_path };
     const root = tree.root.load(.acquire);
-    try builder.discover(root, &policy, tags_filter, min_age_arg, &candidates);
+
+    // The age gate: --min-age on the command line wins over the config
+    // file's. A candidate whose newest write anywhere inside is younger
+    // than this stays; days is what cleanup policies say.
+    var min_age_seconds: u32 = settings.clean_min_age_seconds;
+    if (min_age_arg) |arg| {
+        const days = config.parseAgeDays(arg) orelse
+            exitWithError("bad --min-age '{s}': days, like 7 or 30d", .{arg});
+        const seconds: u64 = @as(u64, days) * 86400;
+        min_age_seconds = @intCast(@min(seconds, @as(u64, std.math.maxInt(u32))));
+    }
+
+    try builder.discover(root, &policy, tags_filter, min_age_seconds, @intCast(unixSeconds()), &candidates);
 
     if (as_json) {
         var body: std.Io.Writer.Allocating = .init(arena);
@@ -5162,10 +5183,10 @@ const CandidateBuilder = struct {
         root: *Node,
         policy: *const config.Policy,
         tags_filter: ?[]const u8,
-        min_age_arg: ?[]const u8,
+        min_age_seconds: u32,
+        now_seconds: u64,
         candidates: *std.ArrayList(CleanCandidate),
     ) !void {
-        _ = min_age_arg;
         var stack: std.ArrayList(Frame) = .empty;
         defer stack.deinit(std.heap.page_allocator);
         const root_tag = classify.Tag.other;
@@ -5181,7 +5202,19 @@ const CandidateBuilder = struct {
                 const never = classify.neverTouch(frame.path);
                 const tags_match = if (tags_filter) |tf| tagsContain(tf, tag.name()) else true;
 
-                if (!never and tag.auto_cleanable() and tags_match and policy.allows(frame.path, tag.name())) {
+                // A node's mtime is the newest write anywhere inside it
+                // (the scan fetch-maxes upward), so one recent file keeps
+                // the whole folder. A folder with no date at all is not
+                // provably old, and old is what min-age asks for.
+                const old_enough = if (min_age_seconds == 0)
+                    true
+                else blk: {
+                    const newest: u64 = frame.node.mtime.load(.monotonic);
+                    if (newest == 0) break :blk false;
+                    break :blk (now_seconds - newest) >= min_age_seconds;
+                };
+
+                if (!never and old_enough and tag.auto_cleanable() and tags_match and policy.allows(frame.path, tag.name())) {
                     const owner = probe.ownerFor(builder.arena, frame.path) catch null;
                     const busy = if (owner) |o| probe.ownerBusy(o) else false;
 
