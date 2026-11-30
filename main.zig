@@ -574,13 +574,24 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, settings: *co
             options.runonce = true;
 
             if (inline_value) |format| {
-                if (std.mem.eql(u8, format, "json")) {
-                    options.runonce_json = true;
-                } else if (std.mem.eql(u8, format, "cache")) {
-                    options.runonce_cache = true;
-                } else {
-                    exitWithUsageError("--runonce takes no value, or =json or =cache, not '{s}'", .{format});
+                // The formats combine: `=cache,json` answers from the
+                // snapshot and writes JSON. Order doesn't matter.
+                var wants_json = false;
+                var wants_cache = false;
+
+                var parts = std.mem.tokenizeScalar(u8, format, ',');
+                while (parts.next()) |part| {
+                    if (std.mem.eql(u8, part, "json")) {
+                        wants_json = true;
+                    } else if (std.mem.eql(u8, part, "cache")) {
+                        wants_cache = true;
+                    } else {
+                        exitWithUsageError("--runonce takes no value, or =json, =cache, =cache,json — not '{s}'", .{format});
+                    }
                 }
+
+                options.runonce_json = wants_json;
+                options.runonce_cache = wants_cache;
             }
 
             continue;
@@ -5772,11 +5783,66 @@ fn tagsContain(tags_value: []const u8, tag_name: []const u8) bool {
     return false;
 }
 
+/// `parseSpanSeconds` reads a span like `7d`, `24h`, `30m`, or a bare
+/// number of seconds — the vocabulary `--since` speaks.
+fn parseSpanSeconds(value: []const u8) ?u64 {
+    const trimmed = std.mem.trim(u8, value, " \t");
+    if (trimmed.len == 0) {
+        return null;
+    }
+
+    const multipliers = [_]struct { suffix: u8, seconds: u64 }{
+        .{ .suffix = 'd', .seconds = 86400 },
+        .{ .suffix = 'h', .seconds = 3600 },
+        .{ .suffix = 'm', .seconds = 60 },
+        .{ .suffix = 's', .seconds = 1 },
+    };
+
+    const last = trimmed[trimmed.len - 1];
+    for (multipliers) |mult| {
+        if (last == mult.suffix) {
+            const count = std.fmt.parseInt(u64, trimmed[0 .. trimmed.len - 1], 10) catch return null;
+            return count *| mult.seconds;
+        }
+    }
+
+    return std.fmt.parseInt(u64, trimmed, 10) catch null;
+}
+
+/// `writeCsvField` quotes a field the way CSV needs when it isn't
+/// plainly a number: paths carry commas and quotes on real disks.
+fn writeCsvField(out: *std.Io.Writer, field: []const u8) !void {
+    var needs_quotes = false;
+    for (field) |byte| {
+        if (byte == ',' or byte == '"' or byte == '\n') {
+            needs_quotes = true;
+            break;
+        }
+    }
+
+    if (!needs_quotes) {
+        try out.writeAll(field);
+        return;
+    }
+
+    try out.writeByte('"');
+    for (field) |byte| {
+        if (byte == '"') {
+            try out.writeAll("\"\"");
+        } else {
+            try out.writeByte(byte);
+        }
+    }
+    try out.writeByte('"');
+}
+
 fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
     var filter_root: ?[]const u8 = null;
     var as_json = false;
     var want_spark = false;
+    var as_csv = false;
     var last: usize = 0;
+    var since_seconds: u64 = 0;
 
     var index: usize = 0;
 
@@ -5787,6 +5853,8 @@ fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
             as_json = true;
         } else if (std.mem.eql(u8, arg, "--spark")) {
             want_spark = true;
+        } else if (std.mem.eql(u8, arg, "--csv")) {
+            as_csv = true;
         } else if (std.mem.eql(u8, arg, "--last")) {
             index += 1;
 
@@ -5796,6 +5864,16 @@ fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
 
             last = std.fmt.parseInt(usize, args[index], 10) catch {
                 exitWithError("--last takes a number, not '{s}'", .{args[index]});
+            };
+        } else if (std.mem.eql(u8, arg, "--since")) {
+            index += 1;
+
+            if (index == args.len) {
+                exitWithError("--since needs a span, like 7d or 24h", .{});
+            }
+
+            since_seconds = parseSpanSeconds(args[index]) orelse {
+                exitWithError("--since takes a span like 7d, 24h or 30m, not '{s}'", .{args[index]});
             };
         } else if (std.mem.startsWith(u8, arg, "-")) {
             exitWithError("unknown history flag '{s}'", .{arg});
@@ -5825,9 +5903,14 @@ fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
     var scans: std.ArrayList(history_mod.ScanRecord) = .empty;
     var events: std.ArrayList(history_mod.EventRecord) = .empty;
 
+    const cutoff: i64 = if (since_seconds > 0) unixSeconds() - @as(i64, @intCast(since_seconds)) else 0;
+
     for (records_all) |record| {
         switch (record) {
             .scan => |scan| {
+                if (scan.ts < cutoff) {
+                    continue;
+                }
                 if (filter_root) |root| {
                     if (!std.mem.eql(u8, scan.root, root)) {
                         continue;
@@ -5836,6 +5919,9 @@ fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
                 try scans.append(arena, scan);
             },
             .event => |event| {
+                if (event.ts < cutoff) {
+                    continue;
+                }
                 if (filter_root) |root| {
                     if (!std.mem.eql(u8, event.root, root)) {
                         continue;
@@ -5844,6 +5930,28 @@ fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
                 try events.append(arena, event);
             },
         }
+    }
+
+    if (as_csv) {
+        // Scripts and spreadsheets: one header, one row per scan; the
+        // clean events follow as their own rows.
+        var body: std.Io.Writer.Allocating = .init(arena);
+        const w = &body.writer;
+
+        try w.writeAll("kind,ts,root,bytes,apparent,files,elapsed_ms\n");
+        for (scans.items) |scan| {
+            try w.print("scan,{d},", .{scan.ts});
+            try writeCsvField(w, scan.root);
+            try w.print(",{d},{d},{d},{d}\n", .{ scan.bytes, scan.apparent, scan.files, scan.elapsed_ms });
+        }
+        for (events.items) |event| {
+            try w.print("event,{d},", .{event.ts});
+            try writeCsvField(w, event.root);
+            try w.print(",{d},0,0,0\n", .{event.bytes_freed});
+        }
+
+        try writeAll(1, body.written());
+        return;
     }
 
     if (as_json) {
