@@ -41,6 +41,11 @@ pub fn init() void {
     _ = WSAStartup(0x0202, &start_data);
 }
 
+/// Whether scan threads should build an io_uring ring at all. Only the
+/// Linux platform implements rings; the flag is declared here so `main`
+/// can set it unconditionally on every platform.
+pub var ring_requested: bool = false;
+
 pub fn initScanThread() void {}
 
 /// Linux frees a scan thread's ring here; Windows keeps nothing of the
