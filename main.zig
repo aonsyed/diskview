@@ -149,6 +149,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return cmdHistory(arena, init, args[2..]);
         }
 
+        if (std.mem.eql(u8, subcommand, "report")) {
+            return cmdReport(arena, init, args[2..]);
+        }
+
         if (std.mem.eql(u8, subcommand, "config")) {
             return cmdConfig(arena, init, args[2..]);
         }
@@ -383,6 +387,10 @@ const help_text = std.fmt.comptimePrint(
     \\
     \\Subcommands:
     \\
+    \\  report                Where the space is, by kind: per-tag byte
+    \\                        totals from one scan, auto-cleanable and
+    \\                        report-only side by side. Flags: --root DIR,
+    \\                        --json.
     \\  clean                 Policy-driven cleanup of what classifies as
     \\                        auto-cleanable (caches, build output, logs,
     \\                        dependency stores) under the policy file.
@@ -3670,7 +3678,15 @@ fn writeHeadlessJson(
         });
     }
 
-    try out.writeAll("],\"largest\":[");
+    try out.writeAll("],");
+
+    // The per-tag breakdown: every byte under its nearest tagged
+    // ancestor, so code and the caches inside it report separately.
+    classifyTree(tree);
+    const totals = computeTagTotals(tree);
+    try writeTagTotalsJson(out, &totals);
+
+    try out.writeAll(",\"largest\":[");
 
     var largest: std.ArrayList(HeadlessRow) = .empty;
     try collectLargest(arena, root, &largest, largest_files_count_max);
@@ -4977,7 +4993,7 @@ fn classifyTree(tree: *Tree) void {
             } else if (!classify.inherits(frame.tag)) {
                 tag = .other;
             }
-        } else if (kind == .mount_point or kind == .unreadable) {
+        } else if (kind == .mount_point or kind == .unreadable or kind == .skipped) {
             tag = .other;
         }
 
@@ -4994,6 +5010,106 @@ fn classifyTree(tree: *Tree) void {
             };
         }
     }
+}
+
+/// Per-tag byte and file totals, where every byte counts toward its
+/// nearest tagged ancestor: a `code` checkout that holds a `Caches`
+/// folder reports those bytes as cache, not code, and the two never
+/// double-count. `regionBytes` answers how much of a node's subtree
+/// belongs to the node's own tag — everything except the regions its
+/// differently-tagged descendants carve out.
+const TagTotals = struct {
+    bytes: u64 = 0,
+    apparent: u64 = 0,
+    files: u64 = 0,
+};
+
+const TagTotalsFrame = struct { node: *Node, parent_tag: classify.Tag };
+
+fn regionBytes(node: *Node, field: enum { bytes, apparent, files }) u64 {
+    const node_tag = classify.Tag.fromInt(node.tag);
+    var carved: u64 = 0;
+
+    var iterator = node.children();
+    while (iterator.next()) |child| {
+        const child_tag = classify.Tag.fromInt(child.tag);
+        const child_value = switch (field) {
+            .bytes => child.bytes.load(.monotonic),
+            .apparent => child.apparent.load(.monotonic),
+            .files => child.files_count.load(.monotonic),
+        };
+
+        if (child_tag != node_tag) {
+            carved += child_value - regionBytes(child, field);
+        } else {
+            carved += regionBytes(child, field);
+        }
+    }
+
+    const node_value = switch (field) {
+        .bytes => node.bytes.load(.monotonic),
+        .apparent => node.apparent.load(.monotonic),
+        .files => node.files_count.load(.monotonic),
+    };
+
+    return node_value - carved;
+}
+
+fn computeTagTotals(tree: *Tree) [config.tag_count]TagTotals {
+    var totals: [config.tag_count]TagTotals = @splat(.{});
+
+    var stack: std.ArrayList(TagTotalsFrame) = .empty;
+    defer stack.deinit(std.heap.page_allocator);
+
+    const root = tree.root.load(.acquire);
+    const root_tag = classify.Tag.fromInt(root.tag);
+    stack.append(std.heap.page_allocator, .{ .node = root, .parent_tag = root_tag }) catch {
+        return totals;
+    };
+
+    while (stack.pop()) |frame| {
+        const node = frame.node;
+        const tag = classify.Tag.fromInt(node.tag);
+        const index = @intFromEnum(tag);
+
+        if (tag != frame.parent_tag) {
+            totals[index].bytes += regionBytes(node, .bytes);
+            totals[index].apparent += regionBytes(node, .apparent);
+            totals[index].files += regionBytes(node, .files);
+        }
+
+        var iterator = node.children();
+        while (iterator.next()) |child| {
+            stack.append(std.heap.page_allocator, .{ .node = child, .parent_tag = tag }) catch {
+                return totals;
+            };
+        }
+    }
+
+    return totals;
+}
+
+/// `writeTagTotalsJson` is the `"tags"` array both `report --json` and
+/// `--runonce=json` carry: one row per tag with bytes, apparent size,
+/// files, and whether the clean engine may take the tag at all.
+fn writeTagTotalsJson(out: *std.Io.Writer, totals: []const TagTotals) !void {
+    try out.writeAll("\"tags\":[");
+    var first = true;
+    for (totals, 0..) |total, index| {
+        const tag = classify.Tag.fromInt(@intCast(index));
+        if (total.bytes == 0 and total.files == 0) continue;
+        if (!first) try out.writeByte(',');
+        first = false;
+        try out.writeAll("{\"tag\":");
+        try writeJsonString(out, tag.name());
+        try out.print(",\"bytes\":{d},\"apparent\":{d},\"files\":{d},\"auto_cleanable\":{}}}", .{
+            total.bytes,
+            total.apparent,
+            total.files,
+            tag.auto_cleanable(),
+        });
+    }
+    try out.writeAll("]");
 }
 
 // ─── clean ────────────────────────────────────────────────────────────────
@@ -5572,6 +5688,127 @@ fn writeSpark(out: *std.Io.Writer, scans: []const history_mod.ScanRecord) !void 
 
         try out.writeAll(blocks[level]);
     }
+}
+
+// ─── report ───────────────────────────────────────────────────────────────
+
+/// `diskview report` answers "where is the space, and how much can a
+/// clean have back" without a browser: per-tag byte totals from one
+/// scan, report-only kinds and auto-cleanable kinds side by side. The
+/// scan is a real scan — the same one `--runonce` makes — and it feeds
+/// the history log like any other.
+fn cmdReport(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
+    var root_arg: ?[]const u8 = null;
+    var as_json = false;
+    var index: usize = 0;
+
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+
+        if (std.mem.eql(u8, arg, "--json")) {
+            as_json = true;
+        } else if (std.mem.eql(u8, arg, "--root")) {
+            index += 1;
+            root_arg = args[index];
+        } else {
+            exitWithError("unknown report flag '{s}'", .{arg});
+        }
+    }
+
+    const paths = try pathSetFor(arena, init);
+    const home = homeDirectory(init) orelse "/tmp";
+    const scan_root = root_arg orelse home;
+    const root_path = platform.realPath(arena, scan_root) catch |err| switch (err) {
+        error.FileNotFound => exitWithError("can't report {s}: it doesn't exist", .{scan_root}),
+        else => exitWithError("can't report {s}: {t}", .{ scan_root, err }),
+    };
+
+    if (!isDirOnDisk(root_path)) {
+        exitWithError("can't report {s}: it isn't a folder", .{root_path});
+    }
+
+    installExitHandlers();
+
+    const scan_started = monotonicMs();
+    const snapshot_path = try snapshotPath(arena, paths.cache_dir, root_path);
+    const gpa = std.heap.smp_allocator;
+    const tree = try Tree.create(gpa, root_path, snapshot_path, platform.defaultWorkersCount());
+    try tree.createEmptyRoot();
+
+    const memory = tree.memories.items[0];
+    const is_complete = runScan(tree, memory.root, null, root_path, memory, true, null);
+
+    if (!is_complete) {
+        exitWithError("the scan was interrupted", .{});
+    }
+
+    saveSnapshot(tree) catch {};
+    classifyTree(tree);
+    const elapsed_ms = monotonicMs() - scan_started;
+
+    recordScanHistory(tree, false, elapsed_ms);
+
+    const totals = computeTagTotals(tree);
+    const root = tree.root.load(.acquire);
+    const total_bytes = root.bytes.load(.monotonic);
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const out = &body.writer;
+
+    if (as_json) {
+        try out.print("{{\"root\":", .{});
+        try writeJsonString(out, root_path);
+        try out.print(",\"bytes\":{d},\"apparent\":{d},\"files\":{d},\"elapsed_ms\":{d},", .{
+            total_bytes,
+            root.apparent.load(.monotonic),
+            root.files_count.load(.monotonic),
+            elapsed_ms,
+        });
+        try writeTagTotalsJson(out, &totals);
+        try out.writeAll("}\n");
+        try writeAll(1, body.written());
+        return;
+    }
+
+    try out.print("disk usage by kind — {s}\n", .{root_path});
+    try out.print("  scan: {d} ms, ", .{elapsed_ms});
+    try humanSizeInto(out, total_bytes);
+    try out.print(" in {d} files\n\n", .{root.files_count.load(.monotonic)});
+
+    const Row = struct { name: []const u8, bytes: u64, files: u64, auto: bool };
+    var rows: [config.tag_count]Row = undefined;
+    var row_count: usize = 0;
+
+    const tag_names = [_][]const u8{ "cache", "build", "logs", "deps", "trash", "models", "code", "docs", "media", "git", "other" };
+    for (tag_names, 0..) |name, tag_index| {
+        const tag = classify.Tag.fromInt(@intCast(tag_index));
+        if (totals[tag_index].bytes == 0 and totals[tag_index].files == 0) continue;
+        rows[row_count] = .{ .name = name, .bytes = totals[tag_index].bytes, .files = totals[tag_index].files, .auto = tag.auto_cleanable() };
+        row_count += 1;
+    }
+
+    std.mem.sort(Row, rows[0..row_count], {}, struct {
+        fn lessThan(_: void, a: Row, b: Row) bool {
+            return a.bytes > b.bytes;
+        }
+    }.lessThan);
+
+    var reclaimable: u64 = 0;
+    for (rows[0..row_count]) |row| {
+        try out.writeAll("  ");
+        try humanSizeInto(out, row.bytes);
+        try out.print("  {d:>5.1}%  {s:<7} {s}\n", .{
+            if (total_bytes > 0) @as(f64, @floatFromInt(row.bytes)) / @as(f64, @floatFromInt(total_bytes)) * 100.0 else 0.0,
+            row.name,
+            if (row.auto) "auto-cleanable" else "report only",
+        });
+        if (row.auto) reclaimable += row.bytes;
+    }
+
+    try out.writeAll("\n  reclaimable (cache, build, logs, deps): ");
+    try humanSizeInto(out, reclaimable);
+    try out.writeAll("\n  see the plan: diskview clean --json\n");
+    try writeAll(1, body.written());
 }
 
 fn cmdConfig(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {

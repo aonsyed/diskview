@@ -816,18 +816,21 @@ const testing = std.testing;
 /// setup only. The main flow takes the environment from `init` instead, and
 /// nothing in the product code reads it here.
 fn testEnv(name: []const u8) ?[]const u8 {
-    const environ: []const [*:0]const u8 = switch (builtin.os.tag) {
-        .linux => std.os.linux.environ,
-        .macos => std.c.environ,
+    // The libc environ, because the test binary links libc: the product
+    // flow takes the environment from `init` instead, and nothing in
+    // the product code reads it here.
+    switch (builtin.os.tag) {
+        .linux, .macos => {},
         else => return null,
-    };
+    }
 
-    for (environ) |entry_ptr| {
-        const entry = std.mem.span(entry_ptr);
-        const equals = std.mem.findScalar(u8, entry, '=') orelse continue;
+    var entry = std.c.environ;
+    while (entry[0]) |value| : (entry += 1) {
+        const text = std.mem.span(@as([*:0]const u8, @ptrCast(value)));
+        const equals = std.mem.findScalar(u8, text, '=') orelse continue;
 
-        if (std.mem.eql(u8, entry[0..equals], name)) {
-            return entry[equals + 1 ..];
+        if (std.mem.eql(u8, text[0..equals], name)) {
+            return text[equals + 1 ..];
         }
     }
 
@@ -900,7 +903,7 @@ fn makeSymbolLink(target: []const u8, link_path: []const u8) !void {
     switch (builtin.os.tag) {
         .linux => {
             const rc = std.os.linux.symlink(target_z, link_z);
-            if (std.os.linux.E.init(rc) != .SUCCESS) {
+            if (std.os.linux.errno(rc) != .SUCCESS) {
                 return error.SymlinkFailed;
             }
         },

@@ -477,6 +477,21 @@ pub fn parsePolicy(allocator: std.mem.Allocator, contents: []const u8, home: []c
     var deny_paths: std.ArrayList([]const u8) = .empty;
     var saw_directive = false;
 
+    // A malformed line refuses the whole file; the entries appended so
+    // far — and the lists' own backing arrays — are freed on the way
+    // out. On success the lists are emptied by `toOwnedSlice` and these
+    // run as no-ops.
+    errdefer {
+        for (allow_tags.items) |item| allocator.free(item);
+        for (deny_tags.items) |item| allocator.free(item);
+        for (allow_paths.items) |item| allocator.free(item);
+        for (deny_paths.items) |item| allocator.free(item);
+        allow_tags.deinit(allocator);
+        deny_tags.deinit(allocator);
+        allow_paths.deinit(allocator);
+        deny_paths.deinit(allocator);
+    }
+
     var lines = std.mem.splitScalar(u8, contents, '\n');
 
     while (lines.next()) |raw_line| {
@@ -584,9 +599,21 @@ fn globHere(pattern: []const u8, path: []const u8) bool {
         }
 
         // `dir/**` covers `dir` itself: a `/` followed by `**` at the
-        // end of the pattern matches the end of the path.
+        // end of the pattern matches the end of the path. Anywhere else
+        // in the path, the `/` must land on a real separator —
+        // `.cache/**` must not swallow `.cache2/x`, which the old
+        // unbounded shortcut did.
         if (std.mem.startsWith(u8, p, "/**")) {
-            return true;
+            if (s.len == 0) {
+                return true;
+            }
+            if (s[0] == '/') {
+                // Consume the separator on both sides; the `**` itself
+                // stays in the pattern for the branch below. (Stripping
+                // two here would leave one `*` and lose the crossing.)
+                return globHere(p[1..], s[1..]);
+            }
+            return false;
         }
 
         if (std.mem.startsWith(u8, p, "**")) {
@@ -668,6 +695,7 @@ test "glob: double star crosses directories" {
     try testing.expect(matchGlob("/home/u/.cache/**", "/home/u/.cache/npm/x/y"));
     try testing.expect(matchGlob("/home/u/.cache/**", "/home/u/.cache"));
     try testing.expect(!matchGlob("/home/u/.cache/**", "/home/u/.cache2/x"));
+    try testing.expect(!matchGlob("/home/u/.cache/**", "/home/u/.cache2"));
     try testing.expect(!matchGlob("/home/u/.cache/**", "/home/u/other/x"));
 }
 
@@ -707,6 +735,10 @@ test "policy parse: tags, paths, deny wins" {
 
     var policy = try parsePolicy(allocator, contents, "/home/u");
     defer {
+        for (policy.allow_tags) |item| allocator.free(item);
+        for (policy.allow_paths) |item| allocator.free(item);
+        for (policy.deny_tags) |item| allocator.free(item);
+        for (policy.deny_paths) |item| allocator.free(item);
         allocator.free(policy.allow_tags);
         allocator.free(policy.allow_paths);
         allocator.free(policy.deny_tags);
@@ -741,6 +773,10 @@ test "policy parse: empty file allows nothing and is fine" {
     const allocator = testing.allocator;
     var policy = try parsePolicy(allocator, "# just a comment\n\n", "/h");
     defer {
+        for (policy.allow_tags) |item| allocator.free(item);
+        for (policy.allow_paths) |item| allocator.free(item);
+        for (policy.deny_tags) |item| allocator.free(item);
+        for (policy.deny_paths) |item| allocator.free(item);
         allocator.free(policy.allow_tags);
         allocator.free(policy.allow_paths);
         allocator.free(policy.deny_tags);

@@ -251,6 +251,7 @@ pub fn parseLine(allocator: std.mem.Allocator, line: []const u8) !?Record {
 
     if (std.mem.indexOf(u8, line, "\"event\":") != null) {
         const event = (try extractString(allocator, line, "\"event\":")) orelse {
+            allocator.free(host);
             return null;
         };
         const mode = (try extractString(allocator, line, "\"mode\":")) orelse "";
@@ -268,6 +269,9 @@ pub fn parseLine(allocator: std.mem.Allocator, line: []const u8) !?Record {
     }
 
     const root = (try extractString(allocator, line, "\"root\":")) orelse {
+        // A torn line: what was extracted so far goes back, or the
+        // garbage-eating test run leaks one string per line.
+        allocator.free(host);
         return null;
     };
 
@@ -433,7 +437,10 @@ test "parse line: scan record round trip" {
     const record = (try parseLine(testing.allocator, line)) orelse {
         return error.TestUnexpectedResult;
     };
-    defer freeRecords(testing.allocator, @constCast(&[_]Record{record})[0..1]);
+    // `freeRecords` frees the strings and the slice they sit in, so the
+    // record goes into a slice of its own first.
+    const records = try testing.allocator.dupe(Record, &.{record});
+    defer freeRecords(testing.allocator, records);
 
     switch (record) {
         .scan => |scan| {
@@ -455,7 +462,8 @@ test "parse line: event record round trip" {
     const record = (try parseLine(testing.allocator, line)) orelse {
         return error.TestUnexpectedResult;
     };
-    defer freeRecords(testing.allocator, @constCast(&[_]Record{record})[0..1]);
+    const records = try testing.allocator.dupe(Record, &.{record});
+    defer freeRecords(testing.allocator, records);
 
     switch (record) {
         .event => |event| {
@@ -494,7 +502,8 @@ test "parse line: escaped path round trip" {
     const record = (try parseLine(testing.allocator, line)) orelse {
         return error.TestUnexpectedResult;
     };
-    defer freeRecords(testing.allocator, @constCast(&[_]Record{record})[0..1]);
+    const records = try testing.allocator.dupe(Record, &.{record});
+    defer freeRecords(testing.allocator, records);
 
     switch (record) {
         .scan => |scan| try testing.expectEqualStrings("/home/u/my “weird” dir", scan.root),

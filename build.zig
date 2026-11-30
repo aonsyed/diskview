@@ -73,6 +73,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+
+    // The removal tests read DISKVIEW_TEST_* through the libc environ;
+    // the product binary stays libc-free.
+    test_module.link_libc = true;
     test_module.addAnonymousImport("index.html.gz", .{ .root_source_file = page });
 
     const tests = b.addTest(.{ .root_module = test_module });

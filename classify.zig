@@ -263,7 +263,8 @@ const testing = std.testing;
 test "folders announce their tag by name" {
     try testing.expectEqual(Tag.deps, tagForFolder("node_modules").?);
     try testing.expectEqual(Tag.build, tagForFolder("__pycache__").?);
-    try testing.expectEqual(Tag.build, tagForFolder("app.DerivedData").?); // suffix rule
+    try testing.expectEqual(Tag.build, tagForFolder("DerivedData").?); // exact name
+    try testing.expect(tagForFolder("app.DerivedData") == null); // DerivedData is exact, not a suffix
     try testing.expectEqual(Tag.cache, tagForFolder("Caches").?);
     try testing.expectEqual(Tag.logs, tagForFolder("MyApp.logs").?); // suffix-less rule ends-with
     try testing.expectEqual(Tag.models, tagForFolder(".ollama").?);

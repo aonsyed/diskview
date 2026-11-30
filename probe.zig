@@ -125,7 +125,7 @@ test "cache owner table: browsers, editors, chat" {
 
     const chrome = try ownerFor(allocator, "/home/u/.cache/google-chrome/Default/Cache");
     try testing.expect(chrome != null);
-    try testing.expect(chrome.?.processes.len > 0);
+    try testing.expect(chrome.?.process_names.len > 0);
 
     const vscode = try ownerFor(allocator, "/home/u/.config/Code/CachedData");
     try testing.expect(vscode != null);
