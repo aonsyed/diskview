@@ -142,10 +142,28 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const arena = arena_state.allocator();
     const args = try init.args.toSlice(arena);
 
+    // ── Config Before Everything ──
+
+    // The config file loads before the command line is parsed, because
+    // the file carries the defaults the flags override: precedence is
+    // CLI > config > built-ins, one rule, everywhere. It loads before
+    // the subcommands too, because they record scans in the history log
+    // through these same globals.
+    const paths = try pathSetFor(arena, init);
+    app_paths = paths;
+    app_settings = config.Settings.load(
+        arena,
+        try paths.settings_file(arena),
+    ) catch .{};
+    applyClassifyNames(arena, &app_settings);
+    host_name = platform.nodeName(&host_name_buffer) orelse "";
+
+    platform.init();
+
     // Subcommands: `diskview history`, `diskview clean`, and friends.
     // Anything whose first argument starts with `-` — or an unknown
-    // positional — falls through to the legacy flag parser, so the
-    // server and the headless modes work exactly as before.
+    // positional — falls through to the flag parser, so the server and
+    // the headless modes work exactly as before.
     if (args.len > 1 and args[1].len > 0 and args[1][0] != '-') {
         const subcommand = args[1];
 
@@ -178,26 +196,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
-    // ── Config Before Flags ──
-
-    // The config file loads before the command line is parsed, because
-    // the file carries the defaults the flags override: precedence is
-    // CLI > config > built-ins, one rule, everywhere.
-    const paths = try pathSetFor(arena, init);
-    app_paths = paths;
-    app_settings = config.Settings.load(
-        arena,
-        try paths.settings_file(arena),
-    ) catch .{};
-    applyClassifyNames(arena, &app_settings);
-    host_name = platform.nodeName(&host_name_buffer) orelse "";
-
     const options = try parseArgs(arena, args, &app_settings) orelse {
         // The help was printed.
         return;
     };
-
-    platform.init();
 
     // The scan workers read these directly; empty globs cost nothing.
     scan_skip_globs = options.skip;
@@ -386,78 +388,74 @@ fn panicWithoutTrace(message: []const u8, first_trace_address: ?usize) noreturn 
 // on standard error and exits with status 2.
 
 const help_text = std.fmt.comptimePrint(
-    \\diskview - a treemap UI for du, about 10x faster
+    \\diskview - a treemap for du, about 10x faster, that can also free
+    \\what it finds, from the browser or the command line
     \\
     \\Scans a filesystem on all cores and shows what is using the space in your
     \\browser. The last scan is cached in ~/.cache/diskview, so the next start
-    \\is instant.
+    \\is instant. The full guide: docs/USAGE.md in the source tree.
     \\
-    \\Usage: diskview [flags]      then open http://127.0.0.1:8093/
-    \\       diskview <command>    subcommands below
+    \\Usage: diskview [flags]            scan, then serve http://127.0.0.1:8093/
+    \\       diskview <command> [args]   a command, below
     \\
-    \\Subcommands:
+    \\Looking, changing nothing:
     \\
-    \\  report                Where the space is, by kind: per-tag byte
-    \\                        totals from one scan, auto-cleanable and
-    \\                        report-only side by side. Flags: --root DIR,
-    \\                        --json.
-    \\  explain PATH...       Every layer's verdict on a path — guard,
-    \\                        never-touch, policy, owner probe — and what
-    \\                        clean would do with it. No scan, no changes.
-    \\  clean                 Policy-driven cleanup of what classifies as
-    \\                        auto-cleanable (caches, build output, logs,
-    \\                        dependency stores) under the policy file.
-    \\                        Flags: --root DIR, --policy FILE, --tags a,b,
-    \\                        --min-age 7d, --json, --yes, --permanent,
-    \\                        --dry-run (plan only, even after --yes),
-    \\                        --allow-fraction N (raise the blast-radius
-    \\                        bar for one run), --force-permanent (an
-    \\                        unattended --permanent without the config
-    \\                        line). Prints the plan and asks by default;
-    \\                        --yes executes; without --yes on a
-    \\                        non-terminal it refuses. Two phases:
-    \\                        --plan-out FILE writes the plan for review,
-    \\                        and --execute FILE --yes runs exactly what
-    \\                        was reviewed — the policy may not have
-    \\                        changed since.
-    \\  rm PATH...            Remove the named paths. Guards and deny rules
-    \\                        still apply. Trash by default, --permanent
-    \\                        for real deletion, --trash to say so
-    \\                        explicitly; asks unless --yes, and refuses
-    \\                        without --yes on a non-terminal.
+    \\  report                Where the space is, by kind: byte totals per
+    \\                        tag, what a clean may take beside what it may
+    \\                        not. --root DIR, --json.
+    \\  explain PATH...       Every layer's verdict on each path — tag,
+    \\                        never-touch, guard, policy, owner — and what
+    \\                        clean would do with it. No scan.
     \\  history [ROOT]        Size of ROOT over time, from the history log.
-    \\                        Flags: --json, --csv, --spark, --last N,
-    \\                        --since 7d. `history verify` checks the
-    \\                        log's hash chain.
-    \\  config                Where config, policy, history and snapshots
-    \\                        live on this machine, plus current settings.
+    \\                        --spark, --csv, --json, --last N, --since 7d.
+    \\                        `history verify` checks the log's hash chain.
+    \\  config                Where the files live and what is set.
     \\                        --check names every unknown config key.
-    \\  policy validate [F]   Check a policy file parses. Default: the
+    \\  policy validate [F]   Check a policy file parses; default: the
     \\                        config folder's policy.conf.
+    \\
+    \\Removing:
+    \\
+    \\  clean                 Remove what the policy allows and the age gate
+    \\                        passes: caches, build output, logs, dependency
+    \\                        stores. Prints the plan and asks; --yes runs it;
+    \\                        --dry-run is the plan alone; --json is the plan
+    \\                        as JSON. Also: --root DIR, --policy FILE,
+    \\                        --tags a,b, --min-age 7d, --permanent,
+    \\                        --allow-fraction N, --force-permanent.
+    \\                        In two phases: --plan-out FILE writes the plan
+    \\                        for review, --execute FILE --yes runs exactly
+    \\                        that, and refuses if the policy changed since.
+    \\  rm PATH...            Remove the named paths, through the same
+    \\                        guards and deny rules. Trash by default;
+    \\                        --permanent, or --trash to say so. Asks unless
+    \\                        --yes.
     \\
     \\Flags:
     \\
     \\  --root <path>         Directory to scan. Default: {s}
     \\  -p, --port <port>     Port to listen on, on 127.0.0.1. Default: 8093
     \\  --threads <n>         Scanner threads. Default: {s}
-    \\  --read-only           Disable removal: the page can look, never
-    \\                        delete, and clean and rm refuse while it
-    \\                        is set.
-    \\  --runonce[=json|cache] Scan once, print a ranked summary to stdout
-    \\                        (=json for a JSON document, =cache to answer
-    \\                        from the last scan's snapshot), and exit. No
-    \\                        server, no port. --noui is the same thing.
-    \\  --allow-host <name>   Also accept requests for this host name (see
-    \\                        Remote access). Repeatable.
+    \\  --read-only           The page can look, never delete, and clean
+    \\                        and rm refuse while it is set.
+    \\  --runonce[=FORMAT]    Scan once, print, exit: no server, no port.
+    \\                        A ranked summary by default; =json one JSON
+    \\                        document; =cache the last scan's snapshot;
+    \\                        =cache,json both. --noui is the same.
+    \\  --incremental         A full scan reuses the measured subtree of
+    \\                        every folder whose identity and write time
+    \\                        match the last scan.
     \\  --skip <glob>         Never descend into folders matching this path
     \\                        glob (** crosses folders, * stays in one).
-    \\                        Repeatable; also in config as [scan] skip.
-    \\  --incremental          A full scan reuses the measured subtree of
-    \\                        every folder whose identity and write time
-    \\                        match the last scan. Off: every folder read.
+    \\                        Repeatable; also [scan] skip in the config.
+    \\  --allow-host <name>   Also answer to this host name (see Remote
+    \\                        access). Repeatable.
     \\  -h, --help            Show this help.
     \\
-    \\Values can be given as `--flag value` or `--flag=value`. {s}
+    \\Values can be given as `--flag value` or `--flag=value`. The scan and
+    \\server flags each have a config-file counterpart, and a flag always
+    \\wins; run `diskview config`.
+    \\{s}
     \\
     \\## Remote access
     \\
@@ -479,9 +477,12 @@ const help_text = std.fmt.comptimePrint(
     \\
     \\## Exit status
     \\
-    \\  0       help was shown
-    \\  1       could not start; the reason is on stderr
-    \\  2       bad command line
+    \\  0       done — the scan, the report, the removal; or help was shown
+    \\  1       refused or failed; the reason is on stderr: a refused path,
+    \\          an invalid policy, another clean already running, a broken
+    \\          history chain, unknown keys from `config --check`
+    \\  2       a bad command line, or clean/rm without --yes when standard
+    \\          input is not a terminal
     \\  128+n   stopped by signal n (130 for Ctrl-C)
 , .{ platform.default_root, platform.threads_help, platform.reading_help });
 
@@ -3979,6 +3980,19 @@ fn writeHeadlessJson(
     try out.writeAll("]}\n");
 }
 
+/// `humanSizeText` is `humanSizeInto` into a caller's buffer, for the
+/// log lines that go through `printToStderr`.
+fn humanSizeText(buffer: []u8, value: u64) []const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    humanSizeInto(&writer, value) catch {};
+    return writer.buffered();
+}
+
+/// `plural` is the word for one, or with an s for more.
+fn plural(count: usize, comptime word: []const u8) []const u8 {
+    return if (count == 1) word else word ++ "s";
+}
+
 /// `humanSize` writes a size the way a person reads it: whole bytes below
 /// a kilobyte, one decimal above.
 fn humanSize(out: *std.Io.Writer, value: u64) !void {
@@ -5089,7 +5103,9 @@ fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const
             else
                 (candidate.refusal.?).text();
             printToStderr("diskview: refusing {s}: {s}\n", .{ candidate.original, reason });
-        } else {
+        } else if (!candidate.is_dir) {
+            // A folder's own size is its directory entry, a few KiB, so
+            // only files are sized: rm doesn't scan what a folder holds.
             total += candidate.size;
         }
     }
@@ -5104,8 +5120,11 @@ fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const
     var body: std.Io.Writer.Allocating = .init(arena);
     const out = &body.writer;
 
-    try out.print("{d} path(s), ", .{candidates.items.len - refused});
-    try humanSizeInto(out, total);
+    try out.print("{d} {s}", .{ candidates.items.len - refused, plural(candidates.items.len - refused, "path") });
+    if (total > 0) {
+        try out.writeAll(", ");
+        try humanSizeInto(out, total);
+    }
     try out.writeAll(":\n");
 
     for (candidates.items) |candidate| {
@@ -5115,7 +5134,11 @@ fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const
         try out.writeAll("  ");
         try out.writeAll(candidate.original);
         try out.writeAll("  (");
-        try humanSizeInto(out, candidate.size);
+        if (candidate.is_dir) {
+            try out.writeAll("folder");
+        } else {
+            try humanSizeInto(out, candidate.size);
+        }
         try out.writeAll(")\n");
     }
 
@@ -5191,7 +5214,8 @@ fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const
             },
         ) catch {};
 
-        printToStderr("diskview: {s} {d} path(s), {d} freed\n", .{ verb, ok_count, freed });
+        var size_buffer: [32]u8 = undefined;
+        printToStderr("diskview: {s} {d} {s}, {s} freed\n", .{ verb, ok_count, plural(ok_count, "path"), humanSizeText(&size_buffer, freed) });
     }
 
     if (failures > 0 or refused > 0) {
@@ -5520,7 +5544,7 @@ const TagTotals = struct {
     files: u64 = 0,
 };
 
-const TagTotalsFrame = struct { node: *Node, parent_tag: classify.Tag };
+const TagTotalsFrame = struct { node: *Node, parent_tag: ?classify.Tag };
 
 fn regionBytes(node: *Node, field: enum { bytes, apparent, files }) u64 {
     const node_tag = classify.Tag.fromInt(node.tag);
@@ -5540,7 +5564,10 @@ fn regionBytes(node: *Node, field: enum { bytes, apparent, files }) u64 {
             // that tag or one deeper: none of it is the node's own.
             carved += child_value;
         } else {
-            carved += regionBytes(child, field);
+            // A child of the same tag holds its own region plus what
+            // deeper tags carved out of it; only that carved part
+            // leaves the node's own.
+            carved += child_value -| regionBytes(child, field);
         }
     }
 
@@ -5563,8 +5590,10 @@ fn computeTagTotals(tree: *Tree) [config.tag_count]TagTotals {
     defer stack.deinit(std.heap.page_allocator);
 
     const root = tree.root.load(.acquire);
-    const root_tag = classify.Tag.fromInt(root.tag);
-    stack.append(std.heap.page_allocator, .{ .node = root, .parent_tag = root_tag }) catch {
+
+    // The root has no parent, so its own region — everything under it
+    // that no deeper tag named — is counted like any other tag's.
+    stack.append(std.heap.page_allocator, .{ .node = root, .parent_tag = null }) catch {
         return totals;
     };
 
@@ -5573,7 +5602,7 @@ fn computeTagTotals(tree: *Tree) [config.tag_count]TagTotals {
         const tag = classify.Tag.fromInt(node.tag);
         const index = @intFromEnum(tag);
 
-        if (tag != frame.parent_tag) {
+        if (frame.parent_tag == null or tag != frame.parent_tag.?) {
             totals[index].bytes += regionBytes(node, .bytes);
             totals[index].apparent += regionBytes(node, .apparent);
             totals[index].files += regionBytes(node, .files);
@@ -5813,6 +5842,7 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     var yes = false;
     var permanent = false;
     var as_json = false;
+    var dry_run = false;
     var root_arg: ?[]const u8 = null;
     var policy_arg: ?[]const u8 = null;
     var tags_filter: ?[]const u8 = null;
@@ -5826,7 +5856,7 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     while (index < args.len) : (index += 1) {
         const arg = args[index];
         if (std.mem.eql(u8, arg, "--yes") or std.mem.eql(u8, arg, "-y")) { yes = true; }
-        else if (std.mem.eql(u8, arg, "--dry-run")) { yes = false; }
+        else if (std.mem.eql(u8, arg, "--dry-run")) { yes = false; dry_run = true; }
         else if (std.mem.eql(u8, arg, "--json")) { as_json = true; }
         else if (std.mem.eql(u8, arg, "--permanent")) { permanent = true; }
         else if (std.mem.eql(u8, arg, "--read-only")) { exitWithError("clean: --read-only disables removal; run clean without it", .{}); }
@@ -5986,9 +6016,10 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
         }
 
         const dropped = plan.paths.len - kept.items.len;
-        printToStderr("diskview: plan {s}: {d} path(s), {d} still candidates, {d} dropped (changed, aged, or refused since)\n", .{
+        printToStderr("diskview: plan {s}: {d} {s}, {d} still candidates, {d} dropped (changed, aged, or refused since)\n", .{
             plan_file,
             plan.paths.len,
+            plural(plan.paths.len, "path"),
             kept.items.len,
             dropped,
         });
@@ -6088,11 +6119,19 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
         }
     }
 
-    try out.print("\n  {d} candidates, ", .{candidates.items.len});
+    try out.print("\n  {d} {s}, ", .{ candidates.items.len, plural(candidates.items.len, "candidate") });
     try humanSizeInto(out, total);
     try out.writeAll(" reclaimable");
-    if (busy_count > 0) try out.print(", {d} skipped (running)", .{busy_count});
+    if (busy_count > 0) try out.print(", {d} {s} (running)", .{ busy_count, plural(busy_count, "skipped") });
     try out.writeAll("\n\n");
+
+    // A dry run is the plan and nothing else: it asks for no
+    // confirmation, because there is nothing to confirm.
+    if (dry_run) {
+        try out.writeAll("  dry run — nothing was removed\n");
+        try writeAll(1, body.written());
+        return;
+    }
 
     if (!yes) {
         if (platform.stdinIsTty()) {
@@ -6157,7 +6196,8 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
         .mode = @tagName(mode), .count = ok_count, .bytes_freed = freed,
     }) catch {};
 
-    printToStderr("diskview: {s} {d} path(s), {d} freed\n", .{ verb, ok_count, freed });
+        var size_buffer: [32]u8 = undefined;
+        printToStderr("diskview: {s} {d} {s}, {s} freed\n", .{ verb, ok_count, plural(ok_count, "path"), humanSizeText(&size_buffer, freed) });
 
     if (failures > 0) std.process.exit(1);
 }
@@ -6212,7 +6252,12 @@ const CandidateBuilder = struct {
             const tag = classify.Tag.fromInt(frame.node.tag);
 
             if (frame.node != root) {
-                const never = classify.neverTouch(frame.path);
+                // A protected store is never descended: nothing under
+                // ~/.ollama or ~/.ssh is a candidate, however tagged.
+                if (classify.neverTouch(frame.path)) {
+                    continue;
+                }
+
                 const tags_match = if (tags_filter) |tf| tagsContain(tf, tag.name()) or (cacheDirTagged(builder.arena, frame.path) and tagsContain(tf, "cache")) else true;
 
                 // The tag as the cleanup engine sees it: a folder that
@@ -6232,7 +6277,15 @@ const CandidateBuilder = struct {
                     proven = hasManifest(builder.arena, parentPath(frame.path) orelse frame.path);
                 }
 
-                const min_age_seconds = cli_min_age orelse settings.minAgeFor(@intFromEnum(effective));
+                // The gate for this candidate: the command line's
+                // --min-age, else the policy file's min-age, else the
+                // tag's own [ages] gate, else the general min-age. A
+                // node's mtime is the newest write anywhere inside it
+                // (the scan fetch-maxes upward), so one recent file
+                // keeps the whole folder. A folder with no date at all
+                // is not provably old, and old is what min-age asks for.
+                const min_age_seconds = cli_min_age orelse
+                    (if (policy.min_age_seconds > 0) policy.min_age_seconds else settings.minAgeFor(@intFromEnum(effective)));
                 const old_enough = if (min_age_seconds == 0)
                     true
                 else blk: {
@@ -6241,17 +6294,30 @@ const CandidateBuilder = struct {
                     break :blk (now_seconds - newest) >= min_age_seconds;
                 };
 
-                if (!never and proven and old_enough and effective.auto_cleanable() and tags_match and policy.allows(frame.path, effective.name())) {
-                    const owner = probe.ownerFor(builder.arena, frame.path) catch null;
-                    const busy = if (owner) |o| probe.ownerBusy(o) else false;
+                if (proven and old_enough and effective.auto_cleanable() and tags_match and policy.allows(frame.path, effective.name())) {
+                    // Two folders are opened rather than taken. A cache
+                    // folder that holds other folders — ~/.cache, a
+                    // browser's Caches — is a shelf of separate tools'
+                    // caches: each is judged on its own age and owner,
+                    // and the shelf itself stays where the tools expect
+                    // it. And any candidate with a protected store
+                    // beneath it is opened so that store is passed over
+                    // while its neighbours go.
+                    const is_shelf = effective == .cache and hasSubfolder(frame.node);
+                    const hides_store = !is_shelf and subtreeHidesStore(builder.arena, frame.node, frame.path);
 
-                    try candidates.append(builder.arena, .{
-                        .path = try builder.arena.dupe(u8, frame.path),
-                        .bytes = frame.node.bytes.load(.monotonic),
-                        .tag = effective, .owner_busy = busy,
-                        .rule = try std.fmt.allocPrint(builder.arena, "{s}:{s}", .{ if (std.mem.eql(u8, rule_tag, "cachedir.tag")) "marker" else "tag", rule_tag }),
-                    });
-                    continue;
+                    if (!is_shelf and !hides_store) {
+                        const owner = probe.ownerFor(builder.arena, frame.path) catch null;
+                        const busy = if (owner) |o| probe.ownerBusy(o) else false;
+
+                        try candidates.append(builder.arena, .{
+                            .path = try builder.arena.dupe(u8, frame.path),
+                            .bytes = frame.node.bytes.load(.monotonic),
+                            .tag = effective, .owner_busy = busy,
+                            .rule = try std.fmt.allocPrint(builder.arena, "{s}:{s}", .{ if (std.mem.eql(u8, rule_tag, "cachedir.tag")) "marker" else "tag", rule_tag }),
+                        });
+                        continue;
+                    }
                 }
             }
 
@@ -6307,6 +6373,42 @@ fn hasManifest(arena: std.mem.Allocator, dir_path: []const u8) bool {
             if (!status.is_folder) {
                 return true;
             }
+        }
+    }
+
+    return false;
+}
+
+/// `hasSubfolder` tells whether a folder holds a folder that was listed
+/// — not a mount point, a skipped or an unreadable one, which are shown
+/// as single nodes.
+fn hasSubfolder(node: *Node) bool {
+    var iterator = node.children();
+    while (iterator.next()) |child| {
+        if (child.kind.load(.monotonic) == .directory) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/// `subtreeHidesStore` tells whether a protected store sits anywhere
+/// beneath `node` — the reason a candidate is opened instead of taken
+/// whole. It walks only the candidates that passed every other check.
+fn subtreeHidesStore(arena: std.mem.Allocator, node: *Node, path: []const u8) bool {
+    var iterator = node.children();
+    while (iterator.next()) |child| {
+        const child_path = std.fmt.allocPrint(arena, "{s}/{s}", .{ path, child.name() }) catch {
+            return true; // Uncheckable is not safe.
+        };
+
+        if (classify.neverTouch(child_path)) {
+            return true;
+        }
+
+        if (child.kind.load(.monotonic) == .directory and subtreeHidesStore(arena, child, child_path)) {
+            return true;
         }
     }
 
@@ -6592,7 +6694,7 @@ fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
         for (events.items) |event| {
             try out.writeAll("  ");
             try writeUtc(out, event.ts);
-            try out.print("  {s} of {d} paths · ", .{ event.mode, event.count });
+            try out.print("  {s} of {d} {s} · ", .{ event.mode, event.count, plural(event.count, "path") });
             try humanSizeInto(out, event.bytes_freed);
             try out.print(" freed ({s})\n", .{event.root});
         }
@@ -6899,9 +7001,15 @@ fn cmdExplain(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
 
         try out.writeAll("  on disk:    ");
         if (status) |s| {
-            try out.print("{s}, ", .{if (s.is_folder) "folder" else "file"});
-            try humanSizeInto(out, s.size);
-            try out.writeAll("\n");
+            if (s.is_folder) {
+                // A folder's own size is its directory entry, a few KiB,
+                // which would read as nonsense next to what it holds.
+                try out.writeAll("folder (its contents aren't measured: explain doesn't scan)\n");
+            } else {
+                try out.writeAll("file, ");
+                try humanSizeInto(out, s.size);
+                try out.writeAll("\n");
+            }
         } else {
             try out.writeAll("present but unreadable\n");
         }
@@ -6954,6 +7062,25 @@ fn cmdExplain(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
             refused = true;
         }
 
+        // The two checks `clean` makes beyond the policy. A generically
+        // named build folder is checked here; the age gate needs the
+        // folder's newest write, which only a scan measures.
+        if (!refused and named.tag.auto_cleanable() and classify.needsManifest(baseName(resolved))) {
+            if (hasManifest(arena, parentPath(resolved) orelse resolved)) {
+                try out.writeAll("  manifest:   a project manifest sits beside it\n");
+            } else {
+                try out.writeAll("  manifest:   none beside it — clean treats a build folder without one as an ordinary folder\n");
+                refused = true;
+            }
+        }
+
+        if (!refused) {
+            const gate = if (policy.min_age_seconds > 0) policy.min_age_seconds else settings.minAgeFor(@intFromEnum(named.tag));
+            if (gate > 0) {
+                try out.print("  age gate:   {d}d for {s} — not checked here; explain doesn't measure the folder's newest write\n", .{ gate / 86400, named.tag.name() });
+            }
+        }
+
         const owner = probe.ownerFor(arena, resolved) catch null;
         if (owner) |o| {
             const busy = probe.ownerBusy(o);
@@ -6969,7 +7096,7 @@ fn cmdExplain(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []
         if (refused) {
             try out.writeAll("  verdict:    clean would leave it alone\n\n");
         } else {
-            try out.writeAll("  verdict:    a candidate — diskview clean --yes would remove it\n\n");
+            try out.writeAll("  verdict:    a candidate for clean — it goes when the age gate (if any) is met and the plan is confirmed\n\n");
         }
     }
 

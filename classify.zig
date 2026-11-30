@@ -317,6 +317,7 @@ pub const never_touch = [_][]const u8{
     "/.cache/huggingface/",
     "/.cache/lm-studio/",
     "/.config/diskview/",
+    "/.cache/diskview/",
     "/Library/Keychains/",
     "Cookies",
     "Login Data",

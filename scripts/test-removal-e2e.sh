@@ -166,32 +166,79 @@ if "$bin" clean --root /tmp/dv-clean-fixture > /dev/null 2>&1; then
     exit 1
 fi
 
-# clean --yes with default policy (cache/build tags): the fixture has a
-# directory named Caches which gets the cache tag. The .ollama directory
-# is a model store and never cleanable. src is code, not auto-cleanable.
+# clean --yes with the default policy (cache and build tags). Caches is a
+# shelf: it holds Chrome's cache, so Chrome goes and the shelf stays. The
+# .cache folder holds npm's cache, and a model store inside it that no
+# policy reaches — the store must survive its neighbour's removal. The
+# top-level .ollama is a model store too; src is code; keep is nothing.
 dv_clean_fixture="/tmp/dv-clean-fixture"
 rm -rf "$dv_clean_fixture"
-mkdir -p "$dv_clean_fixture/Caches/Chrome" "$dv_clean_fixture/.ollama/models" "$dv_clean_fixture/src" "$dv_clean_fixture/keep"
+mkdir -p "$dv_clean_fixture/Caches/Chrome" "$dv_clean_fixture/.ollama/models" \
+    "$dv_clean_fixture/.cache/npm" "$dv_clean_fixture/.cache/huggingface" \
+    "$dv_clean_fixture/src" "$dv_clean_fixture/keep"
 echo cache > "$dv_clean_fixture/Caches/Chrome/data"
 echo model > "$dv_clean_fixture/.ollama/models/llm"
+echo npm > "$dv_clean_fixture/.cache/npm/_cacache"
+echo model > "$dv_clean_fixture/.cache/huggingface/model"
 echo code > "$dv_clean_fixture/src/main.rs"
 echo keep > "$dv_clean_fixture/keep/important"
 
-# Dry-run (default without --yes on tty would ask; use --json to check)
-clean_json=$("$bin" clean --json --root "$dv_clean_fixture" 2>/dev/null | grep -c '"path"')
-if [ "$clean_json" -lt 1 ]; then
-    echo "e2e: clean --json should have at least one candidate" >&2
+# The plan as JSON names Chrome's cache and npm's, and no model store.
+clean_json=$("$bin" clean --json --root "$dv_clean_fixture" 2>/dev/null)
+for wanted in "$dv_clean_fixture/Caches/Chrome" "$dv_clean_fixture/.cache/npm"; do
+    if ! echo "$clean_json" | grep -qF -- "\"path\":\"$wanted\""; then
+        echo "e2e: clean --json should name $wanted; plan: $clean_json" >&2
+        exit 1
+    fi
+done
+if echo "$clean_json" | grep -q "huggingface\|ollama"; then
+    echo "e2e: clean --json must not name a model store; plan: $clean_json" >&2
     exit 1
 fi
 
-# With --yes: Caches is cleaned, .ollama/src/keep are not.
+# A dry run prints the plan, exits 0, and removes nothing.
+if ! "$bin" clean --dry-run --root "$dv_clean_fixture" > /dev/null 2>&1; then
+    echo "e2e: clean --dry-run on non-tty should print the plan and exit 0" >&2
+    exit 1
+fi
+if [ ! -e "$dv_clean_fixture/Caches/Chrome/data" ]; then
+    echo "e2e: clean --dry-run removed something" >&2
+    exit 1
+fi
+
+# The policy file's min-age is honored: nothing a week old here.
+printf 'allow tag cache\nmin-age 7d\n' > "$HOME/policy-age.conf"
+# (grep -c exits 1 on a count of zero, which is the wanted answer here.)
+aged=$("$bin" clean --json --policy "$HOME/policy-age.conf" --root "$dv_clean_fixture" 2>/dev/null | grep -c '"path"' || true)
+if [ "$aged" != "0" ]; then
+    echo "e2e: a policy with min-age 7d should find nothing in a fresh fixture" >&2
+    exit 1
+fi
+rm -f "$HOME/policy-age.conf"
+
+# With --yes: the two caches go; the shelves and everything else stay.
 if ! "$bin" clean --yes --root "$dv_clean_fixture" > /dev/null 2>&1; then
     echo "e2e: clean --yes failed" >&2
     exit 1
 fi
 
-if [ -e "$dv_clean_fixture/Caches" ]; then
-    echo "e2e: clean should have removed Caches" >&2
+if [ -e "$dv_clean_fixture/Caches/Chrome" ]; then
+    echo "e2e: clean should have removed Caches/Chrome" >&2
+    exit 1
+fi
+
+if [ ! -d "$dv_clean_fixture/Caches" ]; then
+    echo "e2e: clean should have left the Caches shelf in place" >&2
+    exit 1
+fi
+
+if [ -e "$dv_clean_fixture/.cache/npm" ]; then
+    echo "e2e: clean should have removed .cache/npm" >&2
+    exit 1
+fi
+
+if [ ! -e "$dv_clean_fixture/.cache/huggingface/model" ]; then
+    echo "e2e: clean must not remove a model store hidden inside a cache folder" >&2
     exit 1
 fi
 
