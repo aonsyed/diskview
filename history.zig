@@ -103,8 +103,10 @@ pub fn appendEvent(state_file: [:0]const u8, rotation_bytes: u64, record: EventR
 }
 
 /// Appends pre-rendered JSONL bytes after rotating the file if it has
-/// grown past the soft limit.
+/// grown past the soft limit. The parent folder is created on demand —
+/// the state dir usually doesn't exist until the first scan.
 fn appendLine(state_file: [:0]const u8, rotation_bytes: u64, line: []const u8) !void {
+    createParentFolders(state_file);
     rotateIfNeeded(state_file, rotation_bytes);
 
     const fd = try platform.openAppend(state_file);
@@ -113,6 +115,29 @@ fn appendLine(state_file: [:0]const u8, rotation_bytes: u64, line: []const u8) !
     var written: usize = 0;
     while (written < line.len) {
         written += try platform.write(fd, line[written..]);
+    }
+}
+
+/// `createParentFolders` makes every missing folder above `path`, one
+/// `createFolder` per prefix, errors ignored (an existing folder is an
+/// error; a real failure surfaces when the file open fails).
+fn createParentFolders(path: [:0]const u8) void {
+    var index: usize = 0;
+
+    while (std.mem.indexOfScalarPos(u8, path, index + 1, '/')) |slash| {
+        if (slash > index + 1 or (index == 0 and slash > 0)) {
+            const prefix = std.fmt.allocPrintSentinel(
+                std.heap.page_allocator,
+                "{s}",
+                .{path[0..slash]},
+                0,
+            ) catch return;
+            defer std.heap.page_allocator.free(prefix);
+
+            platform.createFolder(prefix) catch {};
+        }
+
+        index = slash;
     }
 }
 
