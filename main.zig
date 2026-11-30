@@ -5417,7 +5417,9 @@ fn regionBytes(node: *Node, field: enum { bytes, apparent, files }) u64 {
         };
 
         if (child_tag != node_tag) {
-            carved += child_value - regionBytes(child, field);
+            // Everything under a differently-tagged child belongs to
+            // that tag or one deeper: none of it is the node's own.
+            carved += child_value;
         } else {
             carved += regionBytes(child, field);
         }
@@ -5429,7 +5431,10 @@ fn regionBytes(node: *Node, field: enum { bytes, apparent, files }) u64 {
         .files => node.files_count.load(.monotonic),
     };
 
-    return node_value - carved;
+    // A live tree's totals move while this walks (a rescan, a removal),
+    // so children can momentarily sum to more than their folder says.
+    // The region is then nothing, not a panic.
+    return node_value -| carved;
 }
 
 fn computeTagTotals(tree: *Tree) [config.tag_count]TagTotals {
