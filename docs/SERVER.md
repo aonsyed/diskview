@@ -1,37 +1,52 @@
 # diskview on a server
 
-A server is where the fork stops being a pretty picture and starts
-earning its keep: a scan on a schedule, a policy that says what may go,
-a log that says what happened. Everything here runs unattended, which
-is exactly why the safety layers exist — read SECURITY.md before the
-first `--yes`.
+A server is where the fork earns its keep: a scan on a schedule, a
+policy that says what may go, a log that says what happened. Everything
+here runs unattended, which is exactly why the safety layers exist —
+read SECURITY.md before the first `--yes`.
 
 ## The pieces
 
-- **`diskview --runonce`** — scan, print a ranked summary, exit.
-  `--runonce=json` for a JSON document, `--runonce=cache` to answer
-  from the last scan's snapshot in milliseconds. Nothing is ever
-  removed by these.
-- **`diskview clean --yes --json`** — the policy-driven cleanup. Scans,
-  classifies, matches the policy, probes running apps, and removes
-  what is left. `--json` prints the plan-as-executed: every candidate,
-  what rule chose it, what happened.
-- **`diskview history`** — every scan and every cleanup appends a line
-  to one JSONL file; `diskview history --spark` charts size over time
-  right in the terminal. The before/after record is automatic.
-- **`diskview config`** — print where the files landed on this machine.
-  First thing to run after installing.
+- **`diskview --runonce[=json|cache,json]`** — scan, print, exit.
+  `=json` for a document (with a per-tag `tags` breakdown),
+  `=cache,json` to answer from the last scan's snapshot in
+  milliseconds. Nothing is ever removed by these.
+- **`diskview report [--json]`** — where the space is, by kind: per-tag
+  byte totals, auto-cleanable and report-only side by side. The command
+  a monitoring check asks.
+- **`diskview explain PATH...`** — every layer's verdict on a path. How
+  a policy author debugs.
+- **`diskview clean --yes --json`** — the policy-driven cleanup, or
+  the two-phase form below. Scans, classifies, matches the policy,
+  probes running apps, removes what is left.
+- **`diskview history [--spark|--csv|--json] [--since 7d]`** — every
+  scan and cleanup appends a line; `history verify` checks the log's
+  hash chain.
+- **`diskview config [--check]`** — where the files are and what the
+  effective settings are. First thing to run after installing.
+
+## Make repeat scans nearly free
+
+    [scan]
+    incremental = true
+    skip = /var/lib/docker/**
+
+`incremental` reuses the measured subtree of any folder whose identity
+and write time match the last snapshot: an unchanged tree reads one
+entry per folder instead of all of them. `skip` prunes folders you
+never want counted (shown as skipped, never read). Together they turn a
+five-minute cron into a five-second one.
 
 ## The nightly cron
 
-Cron's environment is bare — give cron the absolute path to the binary,
-and remember the policy is read from the *account that runs the cron*:
+Cron's environment is bare: give it the absolute path, and remember the
+policy is read from the *account that runs the cron*.
 
-    # /etc/cron.d/diskview-clean   (example, adjust paths and schedule)
+    # /etc/cron.d/diskview-clean   (example; adjust paths and schedule)
     17 4 * * *  you  /usr/local/bin/diskview clean --yes --json --root /home/you >> /var/log/diskview.log 2>&1
 
-Or a systemd timer, which logs to the journal and survives reboots that
-land on the missed slot:
+Or a systemd timer, which logs to the journal and catches up after a
+reboot that missed a slot:
 
     # /etc/systemd/system/diskview-clean.service
     [Unit]
@@ -53,51 +68,69 @@ land on the missed slot:
     [Install]
     WantedBy=timers.target
 
-Then `systemctl enable --now diskview-clean.timer`, and
-`journalctl -u diskview-clean.service` reads like a cleanup diary.
+`systemctl enable --now diskview-clean.timer`, and `journalctl -u
+diskview-clean.service` reads like a cleanup diary.
+
+## The reviewed plan (recommended for anything permanent)
+
+Unattended and careful don't have to be opposites. Review on Monday,
+execute nightly:
+
+    diskview clean --plan-out /var/lib/diskview/plan.json --root /home/you
+    # a human reads plan.json, or a script checks it against a change ticket
+    diskview clean --execute /var/lib/diskview/plan.json --yes --root /home/you
+
+Execution refuses if the policy file changed since the plan was
+written, and skips any plan path that is no longer a candidate (aged
+in, removed, newly denied). The plan is a limit, never an override.
+
+## Policy is law — and law is narrow
+
+Under `--yes`, whatever the policy allows happens, unattended. Write
+policies narrow and let them earn trust:
+
+    allow tag cache
+    min-age 7d
+
+Run a week with `--json` and no `--yes` and read the plans first. Then
+add `[ages]`: logs at 14 days, caches at 30, dependency stores at 90.
+Two refusals guard the rest: a plan taking more than `[clean]
+max-fraction` of a large tree stops, and `--permanent --yes` needs a
+deliberate `mode = permanent` in the file.
+
+## The admin floor
+
+On a shared server, the administrator writes
+`/etc/diskview/policy.deny` with deny rules only. No user's policy,
+no `rm --yes`, reaches what it names. An `allow` line in it refuses
+every removal on the machine.
 
 ## Overlap
 
 Two clean runs never interleave: a lock file in the state folder keeps
-the second one out. A run that was killed mid-scan leaves its lock
-behind, and the next run takes it over after checking the pid inside is
-really gone — one bad night does not block every night after. A lock
-whose contents cannot be read as a pid is treated as live: refuse, not
-guess.
+the second one out. A run killed mid-scan leaves its lock behind, and
+the next run takes it over after confirming the pid inside is really
+gone. A lock that can't be read as a pid is treated as live.
 
-## Policy is law — and law is narrow
+## Monitoring
 
-Under `--yes`, whatever the policy allows happens, unattended. That is
-the point and the risk. Write policies narrow and let them earn trust:
+- **`diskview report --json`** — per-tag totals for a check script.
+- **`diskview history --csv --since 7d`** — a week of scans for a
+  spreadsheet or a graph.
+- **`GET /metrics`** — Prometheus text format from a running server:
+  root bytes, files, unreadable folders, entries scanned.
+- **`GET /api/history`** — the same lines `history` reads, as one
+  document; the page draws a sparkline from it.
 
-    # a starting policy: caches only, nothing else, nothing risky
-    allow tag cache
-    min-age 7d
-
-Run a week with `--json` and no `--yes` (the plan-only dry run) and
-read the plans before you let it execute. The tag list in CONFIG.md
-says which tags are auto-cleanable and which clean refuses to take on
-its own, policy or no policy.
-
-## Reading the results
-
-    diskview history                     # table: size, change, files per scan
-    diskview history --spark             # bytes over time as a sparkline
-    diskview history --json | tail -20   # the raw lines, for scripts
-
-Each cleanup also appends an `event` line — mode, count, bytes freed —
-so the freed bytes show up in the same timeline as the growth. The log
-rotates at 5 MB (configurable) to `history.jsonl.1`; logrotate does not
-need to know about it.
+The long-lived server form takes a few daemon conventions: `SIGHUP`
+asks for a rescan of the root now; a systemd unit of `Type=notify`
+hears `READY=1` once the port is taken.
 
 ## Watching without touching
-
-For a dashboard that only ever reads, cron `--runonce=json` into
-whatever renders it, or forward the port and look at the treemap:
 
     ssh -L 8093:127.0.0.1:8093 your-server
     ./diskview --read-only --root /var
 
-`--read-only` turns the removal endpoints off entirely: the page can
-look, never delete. The treemap answers from the snapshot cache after
-the first scan, so a long-lived server shows its disk at once.
+`--read-only` turns removal off everywhere: the page can look, never
+delete, and `clean` and `rm` refuse while it is set. The treemap
+answers from the snapshot cache after the first scan.

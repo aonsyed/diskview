@@ -53,10 +53,11 @@ All three projects are MIT, like this fork; the borrowings are theirs.
 - **Widening.** `W` scans the folder above the tree's own root, grafting
   the measured tree into the wider one read for nothing — widening from
   `~` to `/` costs only what `/` holds beyond `~`.
-- **io_uring on Linux.** When the kernel offers a ring, a scan thread
-  reads a folder's statuses in batched submissions instead of a statx per
-  entry, and falls back to the plain path whenever the ring isn't
-  offered, with nothing lost.
+- **io_uring on Linux: disabled.** The batched ring reader was built and
+  measured, and on a real ring it waits forever for completions that
+  never arrive — and ignores SIGTERM while it does. `--io-uring` is
+  refused with that explanation; the plain read is as fast. The code
+  stays for the day the hang is understood.
 - **A command line.** `--runonce` scans once, prints a ranked summary or
   a JSON document, and exits — no browser needed. The subcommands go
   further: `clean` takes a policy and removes what it allows, `rm`
@@ -69,6 +70,15 @@ All three projects are MIT, like this fork; the borrowings are theirs.
   stops the run; policy can narrow the guards, never widen them. Every
   scan and every cleanup appends to one JSONL history log that
   `diskview history` renders as a table or a sparkline.
+- **Built for servers.** The config file covers everything the flags
+  do — what to scan, what to skip, how deep, per-tag ages, the port —
+  with one precedence rule: flag > file > default. `--incremental`
+  reuses the measured subtree of any folder whose identity and write
+  time are unchanged, so a repeat scan reads one entry per folder
+  instead of all of them. `/etc/diskview/policy.deny` is an
+  administrator's floor no user rule can reach. A running server
+  answers `/metrics` for Prometheus and `/api/history` for the page's
+  sparkline, rescans on `SIGHUP`, and tells systemd when it's ready.
 - **Windows.** The scan walks with `GetFileInformationByHandleEx`, which
   hands each entry's name, file id, allocation, shown size and last write
   over in one call; trash is the Recycle Bin; junctions stay out of the
@@ -130,10 +140,8 @@ carries an emoji directory name through its JSON round trip.
 Reproduce with `sh scripts/bench-docker.sh` and
 `sh scripts/bench-chaos-docker.sh`. Methodology: upstream is timed
 through its server, which is its only front end; this fork through
-`--runonce` — the same engine without a server. `--io-uring`, the
-batched Linux read, is off by default: on a real ring it waits forever
-for completions that never arrive, and that hangs open as the next
-debug.
+`--runonce` — the same engine without a server. No run here used the
+ring reader; it is disabled (see above).
 
 ### On a live production server
 
@@ -207,9 +215,10 @@ folder's children with bytes, apparent size and file counts, unreadable
 folders, and the largest files with paths — for `jq` and friends.
 `--noui` is an alias. A fresh run saves its snapshot, so
 `--runonce=cache` answers the same folder from the last scan in
-milliseconds; the answer says it came from the cache. `--io-uring` asks
-the Linux scan threads to read statuses through an io_uring ring —
-experimental, off by default.
+milliseconds; the answer says it came from the cache. `--incremental`
+makes a fresh run reuse the measured subtree of every folder whose
+identity and write time match that snapshot — an unchanged tree reads
+one entry per folder. `--runonce=cache,json` combines the two formats.
 
 ## The command line
 
@@ -219,26 +228,31 @@ Five subcommands turn the scanner into a tool that can be run again:
 | --- | --- |
 | `clean` | policy-driven cleanup of what classifies as auto-cleanable |
 | `rm PATH...` | remove named paths, through the same guards |
-| `history [ROOT]` | size of a folder over time, from the log |
-| `config` | where the config, policy, history and snapshots live |
+| `report` | where the space is, by kind — per-tag byte totals from one scan |
+| `explain PATH...` | every layer's verdict on a path, and what `clean` would do |
+| `history [ROOT]` | size of a folder over time, from the hash-chained log |
+| `config` | where the config, policy, history and snapshots live; `--check` finds typos |
 | `policy validate [F]` | check a policy file parses |
 
 `clean` prints its plan and asks `[y/N]` on a terminal; `--yes`
 executes and `--json` prints the plan as JSON (the mode a cron run
-parses). On a non-terminal, nothing executes without `--yes`. Its
-flags narrow a run — `--tags cache,logs`, `--min-age 30d`,
-`--permanent`, `--policy FILE`, `--root DIR` — and the policy file
-decides the rest. `rm` trashes by default (`--permanent` for real
-deletion), asks unless `--yes`, and refuses without `--yes` on a
+parses). On a non-terminal, nothing executes without `--yes`. For
+servers there are two phases — `--plan-out FILE` writes the plan a
+human reviews, `--execute FILE --yes` runs exactly that, and refuses if
+the policy changed since. Flags narrow a run — `--tags cache,logs`,
+`--min-age 30d`, `--permanent`, `--policy FILE`, `--root DIR` — and the
+policy file decides the rest. `rm` trashes by default (`--permanent` for
+real deletion), asks unless `--yes`, and refuses without `--yes` on a
 non-terminal.
 
-Every scan and every cleanup appends a line to `history.jsonl`; the
-`history` subcommand renders the timeline, deltas included, with
-`--spark` drawing bytes-over-time as a sparkline and `--json` handing
-over the raw lines. The grammar of both files, the tags, and worked
-examples are in [docs/CONFIG.md](docs/CONFIG.md); running it
-unattended on a server is the subject of [docs/SERVER.md](docs/SERVER.md);
-what stands between `--yes` and your files is [docs/SECURITY.md](docs/SECURITY.md).
+Every scan and every cleanup appends a line to `history.jsonl`, each
+carrying a hash of the line before it; the `history` subcommand renders
+the timeline (`--spark`, `--csv`, `--json`, `--since 7d`), and
+`history verify` names the first line that doesn't follow. The grammar
+of both files, the tags, and worked examples are in
+[docs/CONFIG.md](docs/CONFIG.md); running it unattended on a server is
+the subject of [docs/SERVER.md](docs/SERVER.md); what stands between
+`--yes` and your files is [docs/SECURITY.md](docs/SECURITY.md).
 
 ## In the browser
 

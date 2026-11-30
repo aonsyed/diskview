@@ -199,9 +199,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     platform.init();
 
-    // The Linux platform learns about `--io-uring` before any thread that
-    // would build a ring exists.
-    platform.ring_requested = options.io_uring;
+    // The Linux platform's ring is never requested: see `parseArgs`. It
+    // learns that before any thread that would build a ring exists.
+    platform.ring_requested = false;
 
     // The scan workers read these directly; empty globs cost nothing.
     scan_skip_globs = options.skip;
@@ -413,22 +413,29 @@ const help_text = std.fmt.comptimePrint(
     \\                        dependency stores) under the policy file.
     \\                        Flags: --root DIR, --policy FILE, --tags a,b,
     \\                        --min-age 7d, --json, --yes, --permanent,
-    \\                        --dry-run (plan only, even after --yes).
-    \\                        Prints the plan and asks by default; --yes
-    \\                        executes; without --yes on a non-terminal it
-    \\                        refuses. Two phases: --plan-out FILE writes
-    \\                        the plan for review, and --execute FILE
-    \\                        --yes runs exactly what was reviewed — the
-    \\                        policy may not have changed since.
+    \\                        --dry-run (plan only, even after --yes),
+    \\                        --allow-fraction N (raise the blast-radius
+    \\                        bar for one run), --force-permanent (an
+    \\                        unattended --permanent without the config
+    \\                        line). Prints the plan and asks by default;
+    \\                        --yes executes; without --yes on a
+    \\                        non-terminal it refuses. Two phases:
+    \\                        --plan-out FILE writes the plan for review,
+    \\                        and --execute FILE --yes runs exactly what
+    \\                        was reviewed — the policy may not have
+    \\                        changed since.
     \\  rm PATH...            Remove the named paths. Guards and deny rules
     \\                        still apply. Trash by default, --permanent
     \\                        for real deletion, --trash to say so
     \\                        explicitly; asks unless --yes, and refuses
     \\                        without --yes on a non-terminal.
     \\  history [ROOT]        Size of ROOT over time, from the history log.
-    \\                        Flags: --json, --spark, --last N.
+    \\                        Flags: --json, --csv, --spark, --last N,
+    \\                        --since 7d. `history verify` checks the
+    \\                        log's hash chain.
     \\  config                Where config, policy, history and snapshots
     \\                        live on this machine, plus current settings.
+    \\                        --check names every unknown config key.
     \\  policy validate [F]   Check a policy file parses. Default: the
     \\                        config folder's policy.conf.
     \\
@@ -541,7 +548,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, settings: *co
             platform.defaultWorkersCount(),
         .port = if (settings.server_port > 0) settings.server_port else 8093,
         .read_only = settings.server_read_only,
-        .io_uring = settings.scan_io_uring,
+        .io_uring = false, // The config's [scan] io-uring is ignored; see `parseArgs`.
         .incremental = settings.scan_incremental,
     };
 
@@ -577,13 +584,16 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, settings: *co
         // A switch with no value: `--read-only` means what it says, and
         // so does `--runonce`, which takes an optional `=json` output
         // format instead.
+        //
+        // `--io-uring` is refused: on a real ring the batched read waits
+        // forever for completions and ignores SIGTERM while it does.
+        // The code stays for the day that is understood; the flag
+        // doesn't reach it.
+        if (flag == .io_uring) {
+            exitWithUsageError("--io-uring is disabled: the batched read hangs on a real ring and can't be interrupted; the plain read is as fast", .{});
+        }
         if (flag == .read_only) {
             options.read_only = true;
-            continue;
-        }
-
-        if (flag == .io_uring) {
-            options.io_uring = true;
             continue;
         }
 

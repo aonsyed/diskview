@@ -63,6 +63,25 @@ choices that matter here:
   allow — a human named the path — but deny rules still stop it, and
   the guard still stops it, and without `--yes` on a non-terminal it
   still refuses.
+- **The admin floor.** `/etc/diskview/policy.deny` holds deny rules
+  only and layers under every user's policy, for `clean`, `rm` and
+  `explain` alike. What it denies, no user rule reaches. Any `allow`
+  in it refuses every removal command, so the floor can never become a
+  backdoor.
+- **The policy file is checked too.** One writable by group or others
+  isn't this user's policy: it warns by default, and refuses under
+  `[security] require-safe-policy-perms`.
+- **The reviewed plan is a limit.** `--execute plan.json` runs only
+  what a `--plan-out` wrote, only while the policy file still hashes
+  the same, and skips any plan path that no longer evaluates as a
+  candidate. A plan never overrides a refusal.
+- **Blast radius.** A plan that would take more than `[clean]
+  max-fraction` of a tree of 1 GiB or more refuses — a policy that
+  matched too much is not a cleanup. `--allow-fraction` is a per-run
+  decision, not a file setting.
+- **Permanent, unattended.** `--permanent --yes` with no terminal
+  needs `[clean] mode = permanent` in the file or `--force-permanent`
+  on the line. A terminal still asks.
 
 ## Layer 3 — runtime probes
 
@@ -74,13 +93,45 @@ time, per candidate:
   file id on Windows), or the candidate is skipped;
 - **owner probe** — for caches with a known owner (browsers, editors,
   chat apps), the process table is walked and the app's lock files are
-  probed; if the app is running or the probe cannot complete, the
-  candidate is skipped, because *unknown is never safe*;
+  probed — Chromium's `SingletonLock` is read for the pid it carries,
+  Firefox's `parent.lock` is tested; if the app is running or the
+  probe cannot complete, the candidate is skipped, because *unknown is
+  never safe*;
 - **policy re-check** — the deny rules are matched again against the
   canonical path right before it moves;
+- **the enumeration budget** — permanent deletion counts before it
+  deletes: a candidate whose entries can't all be listed within a
+  million, or that holds an unreadable folder, is kept whole. Deleting
+  what a walk happened to see before it stopped is how partial
+  deletions happen;
 - **the guard, again** — every recursive removal re-checks each entry
   against layer 1 as it walks, and symlinks are unlinked, never
   followed.
+
+## Classification is checked, not assumed
+
+A folder named `build`, `target`, `dist` or `_build` is build output
+only beside a project manifest; one that merely shares the name stays.
+A `CACHEDIR.TAG` file marks a cache whatever the folder is called — the
+one way a name diskview doesn't know can still be cleaned, and the
+marker is a deliberate act by the tool that writes it.
+
+## The audit log is a chain
+
+Every history line carries a hash of the line before it, and
+`diskview history verify` names the first line that doesn't follow —
+an edited or inserted line shows. Truncating the tail is the one edit
+it cannot see.
+
+## Incremental scans and correctness
+
+An incremental full scan reuses a folder's measured subtree only when
+the folder's device, inode and write time all match the last snapshot,
+and only when the write time is at least two seconds older than the
+snapshot: write times have one-second resolution, and a folder written
+in the snapshot's own second compares equal while holding different
+contents. Anything younger is read. Reuse affects what is *measured*;
+every removal still re-stats its path on the disk before it moves.
 
 ## Concurrency
 
