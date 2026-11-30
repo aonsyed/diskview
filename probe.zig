@@ -43,12 +43,33 @@ pub fn ownerBusy(owner: Owner) bool {
     }
 
     for (owner.lock_files) |lock| {
+        // Chromium's SingletonLock is a symlink whose target ends with
+        // the holding pid (`host-PID`), so the holding test is whether
+        // that pid lives — not whether the file can be locked.
+        var link_buffer: [1024]u8 = undefined;
+        if (platform.readLink(lock, &link_buffer)) |target| {
+            if (singletonPid(target)) |pid| {
+                if (platform.pidAlive(pid)) {
+                    return true;
+                }
+                continue; // A stale singleton lock: nobody holds it.
+            }
+        }
+
         if (platform.lockHeld(lock)) {
             return true;
         }
     }
 
     return false;
+}
+
+/// `singletonPid` reads the pid a Chromium SingletonLock carries:
+/// everything after the target's last `-`. Null when there is none —
+/// a plain string, or a link to somewhere else.
+fn singletonPid(target: []const u8) ?i32 {
+    const dash = std.mem.lastIndexOfScalar(u8, target, '-') orelse return null;
+    return std.fmt.parseInt(i32, target[dash + 1 ..], 10) catch null;
 }
 
 /// `pathOwned` tells whether a cache path belongs to a known app that
@@ -90,30 +111,105 @@ const CacheOwner = struct {
 };
 
 /// `ownerFor` finds the probe for a cache path by matching the table
-/// against its components. Returns null for paths that match no rule —
-/// those are cleaned without a probe (they're generic `~/.cache/x`
-/// folders whose tools don't hold locks).
+/// against its components, and derives the lock files that owner holds
+/// while it runs: Chromium's SingletonLock in the config sibling of a
+/// cache folder, Firefox's parent.lock inside its profile. Returns
+/// null for paths that match no rule — those are cleaned without a
+/// probe (they're generic `~/.cache/x` folders whose tools don't hold
+/// locks).
 pub fn ownerFor(allocator: std.mem.Allocator, path: []const u8) !?Owner {
-    var scratch: std.ArrayList(u8) = .empty;
-    defer scratch.deinit(allocator);
+    var components: std.ArrayList([]const u8) = .empty;
+    defer components.deinit(allocator);
 
-    var components = std.mem.tokenizeScalar(u8, path, '/');
+    // An absolute path's empty first component is the root, not a
+    // name; the joins have to know to put the slash back.
+    const absolute = path.len > 0 and path[0] == '/';
 
-    while (components.next()) |component| {
+    var iterator = std.mem.tokenizeScalar(u8, path, '/');
+    while (iterator.next()) |component| {
+        try components.append(allocator, component);
+    }
+
+    for (components.items, 0..) |component, at| {
         for (cache_owners) |owner| {
-            if (component.len == owner.name.len and
-                std.ascii.eqlIgnoreCase(component, owner.name))
+            if (component.len != owner.name.len or
+                !std.ascii.eqlIgnoreCase(component, owner.name))
             {
-                // Firefox's lock file: parent.lock inside the profile.
-                if (std.mem.eql(u8, owner.name, "firefox")) {
-                    return Owner{ .process_names = owner.processes };
-                }
-                return Owner{ .process_names = owner.processes };
+                continue;
             }
+
+            var locks: std.ArrayList([*:0]const u8) = .empty;
+
+            const owner_dir = try joinThrough(allocator, components.items, at, absolute);
+
+            // The chromium family keeps its SingletonLock in the
+            // *config* folder, one sibling over from a cache folder:
+            // ~/.cache/google-chrome's lock is ~/.config/google-chrome/SingletonLock.
+            if (isChromiumFamily(owner.name)) {
+                if (at > 0 and std.mem.eql(u8, components.items[at - 1], ".cache")) {
+                    const config_dir = try joinWithConfig(allocator, components.items, at, absolute);
+                    try locks.append(allocator, try std.fmt.allocPrintSentinel(allocator, "{s}/SingletonLock", .{config_dir}, 0));
+                    try locks.append(allocator, try std.fmt.allocPrintSentinel(allocator, "{s}/lockfile", .{config_dir}, 0));
+                }
+                // A path already inside the config folder probes its
+                // own SingletonLock.
+                try locks.append(allocator, try std.fmt.allocPrintSentinel(allocator, "{s}/SingletonLock", .{owner_dir}, 0));
+            }
+
+            // Firefox holds parent.lock inside its profile folder —
+            // the component right after `firefox`.
+            if (std.mem.eql(u8, owner.name, "firefox") and at + 1 < components.items.len) {
+                const profile_dir = try joinThrough(allocator, components.items, at + 1, absolute);
+                try locks.append(allocator, try std.fmt.allocPrintSentinel(allocator, "{s}/parent.lock", .{profile_dir}, 0));
+            }
+
+            return Owner{
+                .process_names = owner.processes,
+                .lock_files = try locks.toOwnedSlice(allocator),
+            };
         }
     }
 
     return null;
+}
+
+fn isChromiumFamily(name: []const u8) bool {
+    const family = [_][]const u8{ "chromium", "google-chrome", "BraveSoftware", "microsoft-edge", "vivaldi" };
+    for (family) |member| {
+        if (std.mem.eql(u8, member, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `joinThrough` joins the path's first `through + 1` components with
+/// slashes — the prefix a lock file hangs off.
+fn joinThrough(allocator: std.mem.Allocator, components: []const []const u8, through: usize, absolute: bool) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (absolute) try out.append(allocator, '/');
+    for (components[0 .. through + 1], 0..) |component, index| {
+        if (index > 0) try out.append(allocator, '/');
+        try out.appendSlice(allocator, component);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// `joinWithConfig` joins the path's components up to and including
+/// `at`, with the component just before the owner renamed `.cache` →
+/// `.config` — where the chromium family's locks live.
+fn joinWithConfig(allocator: std.mem.Allocator, components: []const []const u8, at: usize, absolute: bool) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (absolute) try out.append(allocator, '/');
+    for (components[0 .. at + 1], 0..) |component, index| {
+        if (index > 0) try out.append(allocator, '/');
+        if (index == at - 1) {
+            try out.appendSlice(allocator, ".config");
+        } else {
+            try out.appendSlice(allocator, component);
+        }
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 // ── Tests ──
@@ -121,15 +217,33 @@ pub fn ownerFor(allocator: std.mem.Allocator, path: []const u8) !?Owner {
 const testing = std.testing;
 
 test "cache owner table: browsers, editors, chat" {
-    const allocator = testing.allocator;
+    // `ownerFor` builds the lock paths in the caller's allocator, which
+    // in production is an arena that lives for the run; the page
+    // allocator stands in here the same way.
+    const allocator = std.heap.page_allocator;
 
     const chrome = try ownerFor(allocator, "/home/u/.cache/google-chrome/Default/Cache");
     try testing.expect(chrome != null);
     try testing.expect(chrome.?.process_names.len > 0);
+    // The chromium family's lock lives in the config sibling of the
+    // cache folder.
+    try testing.expect(chrome.?.lock_files.len >= 1);
+    try testing.expectEqualStrings("/home/u/.config/google-chrome/SingletonLock", std.mem.span(chrome.?.lock_files[0]));
 
     const vscode = try ownerFor(allocator, "/home/u/.config/Code/CachedData");
     try testing.expect(vscode != null);
 
+    const firefox = try ownerFor(allocator, "/home/u/.mozilla/firefox/abc123.default/Caches");
+    try testing.expect(firefox != null);
+    try testing.expect(firefox.?.lock_files.len == 1);
+    try testing.expectEqualStrings("/home/u/.mozilla/firefox/abc123.default/parent.lock", std.mem.span(firefox.?.lock_files[0]));
+
     const unknown = try ownerFor(allocator, "/home/u/.cache/some-random-tool/junk");
     try testing.expect(unknown == null);
+}
+
+test "singleton pid: reads the pid after the last dash" {
+    try testing.expectEqual(@as(i32, 4242), singletonPid("/some/host-4242").?);
+    try testing.expect(singletonPid("/just/a/path") == null);
+    try testing.expect(singletonPid("host-notanumber") == null);
 }

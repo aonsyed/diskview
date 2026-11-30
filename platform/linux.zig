@@ -795,7 +795,7 @@ fn readSmallFile(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
     return buffer[0..@intCast(n)];
 }
 
-fn readLink(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
+pub fn readLink(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
     const n = linux.readlinkat(linux.AT.FDCWD, path, buffer.ptr, buffer.len);
 
     // readlinkat returns the byte count as usize, or -errno cast to

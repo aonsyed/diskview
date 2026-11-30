@@ -242,6 +242,8 @@ pub const Refusal = enum {
     not_on_the_scanned_mount,
     changed_on_disk,
     move_failed,
+    over_enumeration_budget,
+    not_countable,
 
     /// `text` is what the page shows.
     pub fn text(refusal: Refusal) []const u8 {
@@ -256,6 +258,8 @@ pub const Refusal = enum {
             .not_on_the_scanned_mount => "it is not on the scanned disk",
             .changed_on_disk => "it changed since the scan",
             .move_failed => "the removal failed on the disk",
+            .over_enumeration_budget => "more entries than the safety budget counts",
+            .not_countable => "couldn't be counted completely, so it stays",
         };
     }
 };
@@ -474,6 +478,24 @@ pub fn deletePermanently(
     path: [:0]const u8,
     refusal_out: *?Refusal,
 ) MoveError!void {
+    return deletePermanentlyWithBudget(allocator, guard, path, refusal_out, enumeration_budget);
+}
+
+/// A candidate whose entries can't all be counted within this budget is
+/// kept whole — Mole's rule. Deleting what a walk happened to see
+/// before it stopped is how partial deletions happen, so a candidate
+/// too big to count is a candidate too big to delete blind. The number
+/// sits far above any cache folder worth cleaning; only something
+/// approaching a filesystem's scale refuses.
+const enumeration_budget: u64 = 1_000_000;
+
+pub fn deletePermanentlyWithBudget(
+    allocator: std.mem.Allocator,
+    guard: *const Guard,
+    path: [:0]const u8,
+    refusal_out: *?Refusal,
+    budget: u64,
+) MoveError!void {
     _ = allocator;
 
     if (guard.check(path, true, false)) |refusal| {
@@ -490,6 +512,23 @@ pub fn deletePermanently(
         return MoveError.StillRefused;
     };
 
+    // Count first, delete second. The count walk is read-only, so the
+    // safety costs one listing of the tree and nothing else; a tree
+    // with an unreadable folder inside can't be counted completely and
+    // is kept whole as well.
+    var counted: u64 = 0;
+    switch (countTree(guard, path, budget, &counted)) {
+        .complete => {},
+        .over_budget => {
+            refusal_out.* = .over_enumeration_budget;
+            return MoveError.StillRefused;
+        },
+        .failed => {
+            refusal_out.* = .not_countable;
+            return MoveError.StillRefused;
+        },
+    }
+
     removeTree(guard, path, Guard.Identity.of(status)) catch |err| switch (err) {
         error.CrossedMount => {
             refusal_out.* = .holds_a_mount_point;
@@ -497,6 +536,79 @@ pub fn deletePermanently(
         },
         else => return MoveError.WalkFailed,
     };
+}
+
+const CountResult = enum { complete, over_budget, failed };
+
+/// `countTree` walks a candidate read-only, counting what a deletion
+/// would have to remove. It never opens through a link and never
+/// crosses a mount; anything it can't fully see answers `.failed`,
+/// which the caller treats as keep-the-whole-candidate.
+fn countTree(
+    guard: *const Guard,
+    path: [:0]const u8,
+    budget: u64,
+    total: *u64,
+) CountResult {
+    const buffer = std.heap.page_allocator.alignedAlloc(u8, .of(u64), listing_buffer_size) catch {
+        return .failed;
+    };
+    defer std.heap.page_allocator.free(buffer);
+
+    var opened = platform.openFolder(path, buffer, guard.mount);
+
+    switch (opened) {
+        // A file, or something gone between the check and now: one
+        // entry, countable.
+        .vanished => {
+            total.* += 1;
+            return if (total.* > budget) .over_budget else .complete;
+        },
+
+        // A folder we can't open can't be counted completely — and a
+        // deletion would stall on it too. Keep the whole candidate.
+        .denied => return .failed,
+
+        .mount_point => return .failed,
+
+        .listing => {},
+    }
+
+    defer opened.listing.close();
+
+    while (opened.listing.readBatch()) {
+        while (opened.listing.next()) |entry| {
+            total.* += 1;
+            if (total.* > budget) {
+                return .over_budget;
+            }
+
+            const child_status = entry.status orelse continue;
+
+            if (!guard.mount.holds(child_status)) {
+                return .failed;
+            }
+
+            if (child_status.is_folder) {
+                const child = std.fmt.allocPrintSentinel(
+                    std.heap.page_allocator,
+                    "{s}/{s}",
+                    .{ path, entry.name },
+                    0,
+                ) catch {
+                    return .failed;
+                };
+                defer std.heap.page_allocator.free(child);
+
+                switch (countTree(guard, child, budget, total)) {
+                    .complete => {},
+                    else => |result| return result,
+                }
+            }
+        }
+    }
+
+    return .complete;
 }
 
 /// The listing buffer one folder walk holds while it runs. The removal
@@ -1083,6 +1195,36 @@ test "trash refuses a guard refusal before touching anything" {
 
     // The file is still there.
     try testing.expect(pathExists(target));
+}
+
+test "the enumeration budget keeps an uncountable candidate whole" {
+    const allocator = testing.allocator;
+    const setup = try testSetup(allocator);
+    const guard = &setup.guard;
+
+    try writeFixture(setup.root, "big/a.bin", "x");
+    try writeFixture(setup.root, "big/b.bin", "y");
+    try writeFixture(setup.root, "big/c.bin", "z");
+    try writeFixture(setup.root, "small/a.bin", "x");
+    try writeFixture(setup.root, "small/b.bin", "y");
+
+    const big = try std.fmt.allocPrintSentinel(allocator, "{s}/big", .{setup.root}, 0);
+    defer allocator.free(big);
+    const small = try std.fmt.allocPrintSentinel(allocator, "{s}/small", .{setup.root}, 0);
+    defer allocator.free(small);
+
+    // Three files plus the folder itself crosses a budget of three:
+    // the whole candidate is refused, nothing inside is touched.
+    var refusal: ?Refusal = null;
+    try testing.expectError(MoveError.StillRefused, deletePermanentlyWithBudget(allocator, guard, big, &refusal, 3));
+    try testing.expect(refusal == .over_enumeration_budget);
+    try testing.expect(pathExists(big));
+
+    // Under the budget the deletion proceeds as usual.
+    var ok_refusal: ?Refusal = null;
+    try deletePermanentlyWithBudget(allocator, guard, small, &ok_refusal, 3);
+    try testing.expect(ok_refusal == null);
+    try testing.expect(!pathExists(small));
 }
 
 test "permanent deletion removes a tree, including a symlink, and nothing else" {

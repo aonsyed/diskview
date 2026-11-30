@@ -957,6 +957,16 @@ pub fn pidAlive(pid: i32) bool {
     return lastError() == .PERM;
 }
 
+/// `readLink` reads a symbolic link's target. Null when the path isn't
+/// a link — the Chromium lock probe asks, and ordinary files answer.
+pub fn readLink(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    const n = c.readlink(path, buffer.ptr, buffer.len);
+    if (n <= 0 or n > buffer.len) {
+        return null;
+    }
+    return buffer[0..@intCast(n)];
+}
+
 /// `removeFile` unlinks the file or symbolic link at `path`, and tells
 /// whether that worked. A directory refuses here, as `unlink` does; see
 /// `removeFolder`.

@@ -1062,6 +1062,15 @@ const wait_timeout: DWORD = 258; // WAIT_TIMEOUT
 
 extern "kernel32" fn WaitForSingleObject(handle: HANDLE, milliseconds: DWORD) DWORD;
 
+/// `readLink` has no probe to serve on Windows: Chromium's lock there
+/// is a named mutex, not a symlink carrying a pid, so the lockfile
+/// test alone answers. Present for the common probe code.
+pub fn readLink(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    _ = path;
+    _ = buffer;
+    return null;
+}
+
 pub fn removeFile(path: [*:0]const u8) bool {
     var wide_buffer: [path_max]u16 = undefined;
     const wide = wideOf(&wide_buffer, std.mem.span(path)) catch {
