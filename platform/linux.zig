@@ -816,6 +816,32 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
     }
 }
 
+/// `notifySocket` sends one datagram to a Unix socket at `path` —
+/// what sd_notify does with the socket systemd names in
+/// $NOTIFY_SOCKET. Tells whether the datagram went.
+pub fn notifySocket(path: [*:0]const u8, message: []const u8) bool {
+    const path_text = std.mem.span(path);
+
+    if (path_text.len >= 108) {
+        return false;
+    }
+
+    const fd_rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) {
+        return false;
+    }
+
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var address: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = undefined };
+    @memset(&address.path, 0);
+    @memcpy(address.path[0..path_text.len], path_text);
+
+    const sent = linux.sendto(fd, message.ptr, message.len, 0, @ptrCast(&address), @sizeOf(linux.sockaddr.un));
+    return linux.errno(sent) == .SUCCESS;
+}
+
 /// `fileIsShared` tells whether a file is writable by group or others
 /// — a policy anyone else on the machine could edit. Null when the
 /// file can't be read; callers treat that as a warning, never as proof.

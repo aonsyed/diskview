@@ -252,6 +252,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // ── Start ──
 
+    // The port is taken and the first answer is on its way: a systemd
+    // unit of Type=notify is ready now.
+    notifySystemd(init);
+
     // The workers allocate concurrently. In ReleaseSafe, `init.gpa` is the
     // debug allocator, whose single lock made them wait on each other; the
     // SMP allocator keeps its state per thread.
@@ -2082,6 +2086,43 @@ const Server = struct {
             return respond(&request, .ok, "application/json", body.written());
         }
 
+        // `GET /api/history[?path=P&last=N]` is the size-over-time log
+        // as one document: the scans of the folder, newest last, and
+        // the clean events under it. The page draws its sparkline from
+        // this.
+        if (std.mem.eql(u8, route, "/api/history")) {
+            const history_root = if (path.len > 0) path else tree.root_path;
+            const limit: usize = if (queryValue(query, "last")) |text|
+                (std.fmt.parseInt(usize, text, 10) catch 60)
+            else
+                60;
+
+            try writeHistoryResponse(arena, out, history_root, limit);
+
+            return respond(&request, .ok, "application/json", body.written());
+        }
+
+        // `GET /metrics` is the Prometheus text format: what the tree
+        // holds and what the last scan cost, for a monitoring stack.
+        if (std.mem.eql(u8, route, "/metrics")) {
+            const root = tree.root.load(.acquire);
+
+            try out.writeAll("# TYPE diskview_root_bytes gauge\ndiskview_root_bytes ");
+            try out.print("{d}\n", .{root.bytes.load(.monotonic)});
+            try out.writeAll("# TYPE diskview_root_apparent_bytes gauge\ndiskview_root_apparent_bytes ");
+            try out.print("{d}\n", .{root.apparent.load(.monotonic)});
+            try out.writeAll("# TYPE diskview_root_files gauge\ndiskview_root_files ");
+            try out.print("{d}\n", .{root.files_count.load(.monotonic)});
+            try out.writeAll("# TYPE diskview_unreadable_folders gauge\ndiskview_unreadable_folders ");
+            try out.print("{d}\n", .{root.unreadable_count.load(.monotonic)});
+            try out.writeAll("# TYPE diskview_entries_scanned gauge\ndiskview_entries_scanned ");
+            try out.print("{d}\n", .{tree.entries_scanned.load(.monotonic)});
+            try out.writeAll("# TYPE diskview_scan_live gauge\ndiskview_scan_live ");
+            try out.print("{d}\n", .{@intFromBool(status.is_scan_live)});
+
+            return respond(&request, .ok, "text/plain; version=0.0.4", body.written());
+        }
+
         const node = tree.findByPath(path);
 
         if (std.mem.eql(u8, route, "/api/largest")) {
@@ -2969,6 +3010,13 @@ fn coordinate(tree: *Tree) void {
             platform.exit(@intCast(128 + signal));
         }
 
+        // SIGHUP asks for a rescan of the root now — the daemon's
+        // "refresh" signal, what logrotate and friends already send.
+        if (rescan_signal.swap(false, .acq_rel)) {
+            _ = enqueueRescan(tree, tree.root_path) catch {};
+            idle_wakeup.signal();
+        }
+
         if (tree.rescan_request.swap(null, .acq_rel)) |request| {
             if (rescan(tree, request)) {
                 unsaved_since_ms = monotonicMs();
@@ -3449,6 +3497,37 @@ fn installExitHandlers() void {
     };
     std.posix.sigaction(.INT, &action, null);
     std.posix.sigaction(.TERM, &action, null);
+
+    // SIGHUP only asks for a rescan; see `rescan_signal`.
+    const reload: std.posix.Sigaction = .{
+        .handler = .{ .handler = onRescanSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    };
+    std.posix.sigaction(.HUP, &reload, null);
+}
+
+/// Set by SIGHUP; the coordinator answers it with a rescan of the root.
+var rescan_signal = Atomic(bool).init(false);
+
+fn onRescanSignal(_: std.posix.SIG) callconv(.c) void {
+    rescan_signal.store(true, .release);
+    idle_wakeup.signal();
+}
+
+/// `notifySystemd` tells a systemd unit of Type=notify that the server
+/// is ready. It writes READY=1 to the socket systemd put in
+/// $NOTIFY_SOCKET, and is a no-op without one.
+fn notifySystemd(init: std.process.Init.Minimal) void {
+    const socket_path = envPosix(init, "NOTIFY_SOCKET") orelse {
+        return;
+    };
+
+    if (socket_path.len == 0 or socket_path[0] != '/') {
+        return;
+    }
+
+    _ = platform.notifySocket(socket_path.ptr, "READY=1");
 }
 
 const set_console_ctrl_handler: *const fn (
@@ -5121,6 +5200,70 @@ fn effectivePolicy(
     }
 
     return .{ .policy = user, .path = policy_path, .floor_applied = false };
+}
+
+/// `writeHistoryResponse` is `/api/history`: the scans of one root,
+/// the newest `limit` of them, and the clean events under it.
+fn writeHistoryResponse(arena: std.mem.Allocator, out: *std.Io.Writer, root_path: []const u8, limit: usize) !void {
+    const empty = "{\"scans\":[],\"events\":[]}";
+
+    const paths = app_paths orelse {
+        try out.writeAll(empty);
+        return;
+    };
+
+    const file = try paths.history_file(arena);
+    const records = history_mod.loadAll(arena, file) catch {
+        try out.writeAll(empty);
+        return;
+    };
+
+    var scans: std.ArrayList(history_mod.ScanRecord) = .empty;
+    var events: std.ArrayList(history_mod.EventRecord) = .empty;
+
+    for (records) |record| {
+        switch (record) {
+            .scan => |scan| {
+                if (std.mem.eql(u8, scan.root, root_path)) {
+                    try scans.append(arena, scan);
+                }
+            },
+            .event => |event| {
+                if (std.mem.eql(u8, event.root, root_path)) {
+                    try events.append(arena, event);
+                }
+            },
+        }
+    }
+
+    const shown = if (scans.items.len > limit) scans.items[scans.items.len - limit ..] else scans.items;
+
+    try out.writeAll("{\"scans\":[");
+
+    for (shown, 0..) |scan, index| {
+        if (index > 0) {
+            try out.writeByte(',');
+        }
+        try out.print("{{\"ts\":{d},\"bytes\":{d},\"apparent\":{d},\"files\":{d},\"cached\":{}}}", .{
+            scan.ts, scan.bytes, scan.apparent, scan.files, scan.cached,
+        });
+    }
+
+    try out.writeAll("],\"events\":[");
+
+    for (events.items, 0..) |event, index| {
+        if (index > 0) {
+            try out.writeByte(',');
+        }
+        try out.writeAll("{\"ts\":");
+        try out.print("{d},\"event\":", .{event.ts});
+        try writeJsonString(out, event.event);
+        try out.writeAll(",\"mode\":");
+        try writeJsonString(out, event.mode);
+        try out.print(",\"count\":{d},\"bytes_freed\":{d}}}", .{ event.count, event.bytes_freed });
+    }
+
+    try out.writeAll("]}");
 }
 
 /// `applyClassifyNames` hands the config's `[classify]` names to the

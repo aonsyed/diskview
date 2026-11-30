@@ -180,6 +180,7 @@
   <div class="stat"><div class="label">Of disk</div><div class="value" id="s-disk">–</div></div>
   <div class="stat"><div class="label">Files</div><div class="value" id="s-files">–</div></div>
   <div class="stat" id="s-change-wrap"><div class="label">Since snapshot</div><div class="value" id="s-change">–</div></div>
+  <div class="stat" id="s-spark-wrap" style="display:none"><div class="label">Over time</div><svg id="s-spark" width="120" height="26" preserveAspectRatio="none"></svg></div>
   <div class="stat" id="s-unreadable-wrap" data-tip="diskview couldn't list these folders as your user. Run it with sudo to include them."><div class="label">Can't read</div><div class="value grow" id="s-unreadable">–</div></div>
   <div class="diskbar"><div class="track"><span class="here" id="d-here"></span><span class="used" id="d-used"></span></div>
     <div class="legend"><span id="d-left"></span><span id="d-right"></span></div></div>
@@ -545,7 +546,34 @@ let theme = null;
 
 // ─── Loading ────────────────────────────────────────────────────────────────
 
+// `loadSpark` draws the size-over-time sparkline from /api/history —
+// the same lines `diskview history` reads. At most once a minute; the
+// strip stays hidden until two scans exist.
+let sparkLoadedAt = 0;
+async function loadSpark() {
+  if (Date.now() - sparkLoadedAt < 60000) return;
+  sparkLoadedAt = Date.now();
+
+  let history;
+  try { history = await (await fetch('/api/history')).json(); } catch { return; }
+
+  const scans = (history.scans || []).filter(scan => !scan.cached);
+  if (scans.length < 2) return;
+
+  const values = scans.slice(-60).map(scan => scan.bytes);
+  const min = Math.min(...values), max = Math.max(...values);
+  const span = (max - min) || 1;
+  const points = values.map((value, index) =>
+    `${(index / (values.length - 1)) * 120},${24 - ((value - min) / span) * 22}`).join(' ');
+
+  $('s-spark').innerHTML = `<polyline points="${points}" fill="none" stroke="currentColor" stroke-width="1.5"/>`;
+  const wrap = $('s-spark-wrap');
+  wrap.style.display = '';
+  wrap.dataset.tip = `${scans.length} scans · ${bytes(min)} – ${bytes(max)}`;
+}
+
 async function load() {
+  loadSpark();
   const request = ++state.loads;
 
   // A poll of the folder in view says which version of the tree it has, and

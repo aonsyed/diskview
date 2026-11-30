@@ -1040,6 +1040,14 @@ pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
     }
 }
 
+/// `notifySocket` is the sd_notify call, which has no socket to reach
+/// on Windows.
+pub fn notifySocket(path: [*:0]const u8, message: []const u8) bool {
+    _ = path;
+    _ = message;
+    return false;
+}
+
 /// `fileIsShared` has no mode bits to read on Windows, where access is
 /// an ACL question; false means "not known to be shared".
 pub fn fileIsShared(path: [*:0]const u8) ?bool {
