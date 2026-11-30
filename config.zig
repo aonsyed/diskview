@@ -95,6 +95,7 @@ pub const Settings = struct {
     scan_skip: []const []const u8 = &.{}, // globs; pruned, never read
     scan_max_depth: u32 = 0, // 0 = unlimited
     scan_io_uring: bool = false,
+    scan_incremental: bool = false,
 
     // [server]
     server_port: u16 = 0, // 0 = the default 8093
@@ -227,6 +228,10 @@ pub fn parseSettings(allocator: std.mem.Allocator, contents: []const u8) !Settin
                     settings.scan_io_uring = parseBool(value) orelse return error.BadConfig;
                     continue;
                 }
+                if (std.mem.eql(u8, key, "incremental")) {
+                    settings.scan_incremental = parseBool(value) orelse return error.BadConfig;
+                    continue;
+                }
             }
             if (std.mem.eql(u8, sec, "server")) {
                 if (std.mem.eql(u8, key, "port")) {
@@ -316,7 +321,7 @@ pub fn checkSettings(allocator: std.mem.Allocator, contents: []const u8) ![]cons
     var unknown: std.ArrayList([]const u8) = .empty;
 
     const known = [_][]const u8{
-        "scan.root",       "scan.threads",                    "scan.skip",     "scan.max-depth", "scan.io-uring",
+        "scan.root",       "scan.threads",                    "scan.skip",     "scan.max-depth", "scan.io-uring", "scan.incremental",
         "server.port",     "server.read-only",                "server.allow-host",
         "clean.mode",      "clean.min-age",                   "clean.max-fraction",
         "history.enabled", "history.rotation-mb",

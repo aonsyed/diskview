@@ -89,6 +89,10 @@ var app_paths: ?config.PathSet = null;
 var scan_skip_globs: []const []const u8 = &.{};
 var scan_max_depth: u32 = 0;
 
+/// `--incremental`: a full scan reuses the measured subtree of any
+/// folder whose identity and write time match the tree it replaces.
+var scan_incremental = false;
+
 /// The settings from config.conf, loaded once in `main`; defaults until
 /// then.
 var app_settings: config.Settings = .{};
@@ -201,6 +205,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // The scan workers read these directly; empty globs cost nothing.
     scan_skip_globs = options.skip;
     scan_max_depth = app_settings.scan_max_depth;
+    scan_incremental = options.incremental;
 
     // ── Check The Root And The Port ──
 
@@ -439,6 +444,9 @@ const help_text = std.fmt.comptimePrint(
     \\  --skip <glob>         Never descend into folders matching this path
     \\                        glob (** crosses folders, * stays in one).
     \\                        Repeatable; also in config as [scan] skip.
+    \\  --incremental          A full scan reuses the measured subtree of
+    \\                        every folder whose identity and write time
+    \\                        match the last scan. Off: every folder read.
     \\  -h, --help            Show this help.
     \\
     \\Values can be given as `--flag value` or `--flag=value`. {s}
@@ -480,6 +488,9 @@ const Options = struct {
     /// list from `scan_skip_globs`.
     skip: []const []const u8 = &.{},
 
+    /// `--incremental`: reuse unchanged subtrees in a full scan.
+    incremental: bool = false,
+
     /// `--read-only` keeps the removal endpoints off: the page can look,
     /// never delete. Removal is on by default, guarded; see `removal.zig`.
     read_only: bool = false,
@@ -502,7 +513,7 @@ const Options = struct {
     runonce_cache: bool = false,
 };
 
-const Flag = enum { root, port, threads, allow_host, skip, read_only, runonce, io_uring };
+const Flag = enum { root, port, threads, allow_host, skip, incremental, read_only, runonce, io_uring };
 
 /// `parseArgs` reads the command line into options, starting from the
 /// settings the config file already chose: an explicit flag wins, the
@@ -526,6 +537,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, settings: *co
         .port = if (settings.server_port > 0) settings.server_port else 8093,
         .read_only = settings.server_read_only,
         .io_uring = settings.scan_io_uring,
+        .incremental = settings.scan_incremental,
     };
 
     var allowed_hosts: std.ArrayList([]const u8) = .empty;
@@ -567,6 +579,11 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, settings: *co
 
         if (flag == .io_uring) {
             options.io_uring = true;
+            continue;
+        }
+
+        if (flag == .incremental) {
+            options.incremental = true;
             continue;
         }
 
@@ -632,7 +649,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, settings: *co
             .skip => try skip_globs.append(arena, text),
 
             // Taken above, before the value was read.
-            .read_only, .runonce, .io_uring => {},
+            .read_only, .runonce, .io_uring, .incremental => {},
         }
     }
 
@@ -673,6 +690,10 @@ fn flagNamed(name: []const u8) ?Flag {
 
     if (std.mem.eql(u8, name, "--io-uring")) {
         return .io_uring;
+    }
+
+    if (std.mem.eql(u8, name, "--incremental")) {
+        return .incremental;
     }
 
     return null;
@@ -814,10 +835,21 @@ const Node = struct {
     /// open the folder.
     kind: Atomic(Kind),
 
+    /// For an incremental rescan: the folder's own identity and write
+    /// time as the scan saw them, and its own inode's bytes. A folder
+    /// whose identity and time are unchanged has unchanged contents, so
+    /// its measured subtree is reused without a single read.
+    id_device: u32 = 0,
+    id_inode: u32 = 0,
+    own_mtime: u32 = 0,
+    own_bytes: u64 = 0,
+    own_apparent: u64 = 0,
+
     comptime {
-        // The tag byte fits the struct's existing alignment padding, so the
-    // size is unchanged by classification.
-    assert(@sizeOf(Node) == 72);
+    // The tag byte fits the struct's existing alignment padding, so the
+    // size is unchanged by classification; the identity fields cost at
+    // most 32 bytes more.
+    assert(@sizeOf(Node) <= 104);
     }
 
     /// `create` allocates a node with its name after it. A name is at most
@@ -3466,9 +3498,16 @@ fn runOnce(arena: std.mem.Allocator, root_path: [:0]const u8, snapshot_path: [:0
 
     var cached = false;
 
-    if (options.runonce_cache) {
+    // The last scan's tree is what an incremental scan reuses; with
+    // `=cache` it is the answer itself.
+    var previous: ?*Node = null;
+
+    if (options.runonce_cache or options.incremental) {
         if (loadSnapshot(tree)) {
-            cached = true;
+            if (options.runonce_cache) {
+                cached = true;
+            }
+            previous = tree.root.load(.acquire);
         } else |_| {
             // No snapshot, or one this build can't read: a fresh scan is
             // the answer either way.
@@ -3478,8 +3517,8 @@ fn runOnce(arena: std.mem.Allocator, root_path: [:0]const u8, snapshot_path: [:0
     if (!cached) {
         try tree.createEmptyRoot();
 
-        const memory = tree.memories.items[0];
-        const is_complete = runScan(tree, memory.root, null, root_path, memory, true, null);
+        const memory = tree.memories.items[tree.memories.items.len - 1];
+        const is_complete = runScan(tree, memory.root, previous, root_path, memory, true, null);
 
         if (!is_complete) {
             exitWithError("the scan was interrupted", .{});
@@ -3878,6 +3917,53 @@ const Worker = struct {
             return 0;
         };
 
+        // ── Incremental Reuse ──
+        //
+        // The same folder, by identity, with the same write time as the
+        // tree the scan replaces: its listing can't have changed, so its
+        // measured children are copied over and nothing is read. Only a
+        // full scan reuses (a rescan was asked for on purpose), and only
+        // a predecessor that was itself fully listed.
+        if (scan_incremental and worker.scan.is_full) {
+            if (item.predecessor) |earlier| {
+                if (earlier.kind.load(.monotonic) == .directory and
+                    folder.id_device != 0 and
+                    folder.id_device == earlier.id_device and
+                    folder.id_inode == earlier.id_inode and
+                    folder.own_mtime == earlier.own_mtime and
+                    // Write times have one-second resolution: a folder
+                    // written in the second the snapshot was taken
+                    // compares equal while holding different contents.
+                    // Only a folder comfortably older than the snapshot
+                    // is provably unchanged.
+                    @as(i64, folder.own_mtime) + 2 <= worker.scan.tree.snapshot_taken)
+                {
+                    var iterator = earlier.children();
+
+                    while (iterator.next()) |old_child| {
+                        const copy = worker.copyInto(old_child, folder, old_child.name()) orelse {
+                            _ = folder.unreadable_count.fetchAdd(1, .monotonic);
+                            break;
+                        };
+
+                        folder.linkChild(copy);
+                    }
+
+                    const content = earlier.bytes.load(.monotonic) -| earlier.own_bytes;
+                    addToTotals(folder, .{
+                        .bytes = content,
+                        .apparent = earlier.apparent.load(.monotonic) -| earlier.own_apparent,
+                        .mtime = earlier.mtime.load(.monotonic),
+                        .files_count = earlier.files_count.load(.monotonic),
+                        .unreadable_count = earlier.unreadable_count.load(.monotonic),
+                    });
+                    folder.entries_count = earlier.entries_count;
+
+                    return 0;
+                }
+            }
+        }
+
         var listing = switch (platform.openFolder(path, &worker.entries_buffer, tree.mount)) {
             .listing => |listing| listing,
 
@@ -3970,7 +4056,7 @@ const Worker = struct {
                         }
                     }
 
-                    pending.bytes += worker.addSubfolder(folder, name, status.bytes, status.size);
+                    pending.bytes += worker.addSubfolder(folder, name, status);
                     pending.mtime = @max(pending.mtime, status.mtime);
                 } else {
                     // Every name of a file counts as a file.
@@ -4222,6 +4308,11 @@ const Worker = struct {
             .snapshot_bytes = old.snapshot_bytes,
             .entries_count = old.entries_count,
             .kind = .init(old.kind.load(.monotonic)),
+            .id_device = old.id_device,
+            .id_inode = old.id_inode,
+            .own_mtime = old.own_mtime,
+            .own_bytes = old.own_bytes,
+            .own_apparent = old.own_apparent,
         }, name) catch {
             return null;
         };
@@ -4246,14 +4337,23 @@ const Worker = struct {
     /// returns the bytes of the folder's own inode, which count toward the
     /// folder and the folders above it; the folder's apparent size rides
     /// the same way.
-    fn addSubfolder(worker: *Worker, parent: *Node, name: []const u8, bytes: u64, apparent: u64) u64 {
+    fn addSubfolder(worker: *Worker, parent: *Node, name: []const u8, status: platform.Status) u64 {
         const scan = worker.scan;
+        const bytes = status.bytes;
+        const apparent = status.size;
 
         const child = worker.addChild(parent, name, .directory, bytes, 0) orelse {
             return 0;
         };
 
         _ = child.node.apparent.fetchAdd(apparent, .monotonic);
+
+        // Identity for an incremental rescan; see `Node`.
+        child.node.id_device = @truncate(status.device);
+        child.node.id_inode = @truncate(status.inode);
+        child.node.own_mtime = status.mtime;
+        child.node.own_bytes = bytes;
+        child.node.own_apparent = apparent;
 
         const item: WorkItem = .{ .folder = child.node, .predecessor = child.predecessor };
 
@@ -4634,8 +4734,9 @@ const LinkedFiles = struct {
 // has its own snapshot under ~/.cache/diskview, named by a hash of the
 // root's path.
 
-// Snapshot format 7: adds the `skipped` folder kind.
-const snapshot_magic = "diskview snapshot 7\n";
+// Snapshot format 8: adds each folder's identity and own write time,
+// for incremental rescans.
+const snapshot_magic = "diskview snapshot 8\n";
 
 // ─── rm ───────────────────────────────────────────────────────────────────
 
@@ -5462,10 +5563,13 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     const snapshot_path = try snapshotPath(arena, paths.cache_dir, root_path);
     const gpa = std.heap.smp_allocator;
     const tree = try Tree.create(gpa, root_path, snapshot_path, platform.defaultWorkersCount());
+    const previous = previousRoot(tree);
     try tree.createEmptyRoot();
 
-    const memory = tree.memories.items[0];
-    const is_complete = runScan(tree, memory.root, null, root_path, memory, true, null);
+    // The memory `createEmptyRoot` just made is the last one; a loaded
+    // snapshot's memory sits before it with a single arena.
+    const memory = tree.memories.items[tree.memories.items.len - 1];
+    const is_complete = runScan(tree, memory.root, previous, root_path, memory, true, null);
 
     if (!is_complete) {
         platform.close(lock_fd);
@@ -6117,6 +6221,21 @@ fn writeSpark(out: *std.Io.Writer, scans: []const history_mod.ScanRecord) !void 
     }
 }
 
+/// `previousRoot` loads the last scan's snapshot, for an incremental
+/// scan to reuse: the tree it returns stays valid until the scan that
+/// replaced it is published. Null when there is none.
+fn previousRoot(tree: *Tree) ?*Node {
+    if (!scan_incremental) {
+        return null;
+    }
+
+    if (loadSnapshot(tree)) {
+        return tree.root.load(.acquire);
+    } else |_| {
+        return null;
+    }
+}
+
 // ─── report ───────────────────────────────────────────────────────────────
 
 /// `diskview report` answers "where is the space, and how much can a
@@ -6160,10 +6279,13 @@ fn cmdReport(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []c
     const snapshot_path = try snapshotPath(arena, paths.cache_dir, root_path);
     const gpa = std.heap.smp_allocator;
     const tree = try Tree.create(gpa, root_path, snapshot_path, platform.defaultWorkersCount());
+    const previous = previousRoot(tree);
     try tree.createEmptyRoot();
 
-    const memory = tree.memories.items[0];
-    const is_complete = runScan(tree, memory.root, null, root_path, memory, true, null);
+    // The memory `createEmptyRoot` just made is the last one; a loaded
+    // snapshot's memory sits before it with a single arena.
+    const memory = tree.memories.items[tree.memories.items.len - 1];
+    const is_complete = runScan(tree, memory.root, previous, root_path, memory, true, null);
 
     if (!is_complete) {
         exitWithError("the scan was interrupted", .{});
@@ -6668,6 +6790,15 @@ fn writeSnapshotNode(writer: *std.Io.Writer, node: *Node) std.Io.Writer.Error!vo
     try writer.writeInt(u32, node.name_size, .little);
     try writer.writeAll(node.name());
 
+    // Folders carry their identity, for incremental rescans.
+    if (node.kind.load(.monotonic) == .directory) {
+        try writer.writeInt(u32, node.id_device, .little);
+        try writer.writeInt(u32, node.id_inode, .little);
+        try writer.writeInt(u32, node.own_mtime, .little);
+        try writer.writeInt(u64, node.own_bytes, .little);
+        try writer.writeInt(u64, node.own_apparent, .little);
+    }
+
     var iterator = node.children();
 
     while (iterator.next()) |child| {
@@ -6747,6 +6878,11 @@ fn readSnapshotNode(
         .snapshot_bytes = bytes,
         .entries_count = entries_count,
         .kind = .init(kind),
+        .id_device = if (kind == .directory) try reader.takeInt(u32, .little) else 0,
+        .id_inode = if (kind == .directory) try reader.takeInt(u32, .little) else 0,
+        .own_mtime = if (kind == .directory) try reader.takeInt(u32, .little) else 0,
+        .own_bytes = if (kind == .directory) try reader.takeInt(u64, .little) else 0,
+        .own_apparent = if (kind == .directory) try reader.takeInt(u64, .little) else 0,
     }, name);
 
     if (parent) |folder| {
