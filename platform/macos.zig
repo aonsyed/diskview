@@ -780,6 +780,42 @@ pub fn createFile(path: [*:0]const u8) error{CreateFailed}!i32 {
     return fd;
 }
 
+/// `openAppend` opens the file at `path` for writing at its end,
+/// creating it (mode 0600, owner-only) when missing — the history log's
+/// append-only write.
+pub fn openAppend(path: [*:0]const u8) error{OpenFailed}!i32 {
+    const fd = c.openat(c.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    }, @as(c_uint, 0o600));
+
+    if (fd < 0) {
+        return error.OpenFailed;
+    }
+
+    return fd;
+}
+
+extern "c" fn gethostname(name: [*]u8, namelen: c_int) c_int;
+
+/// `nodeName` is the machine's hostname into the caller's buffer; null
+/// when the system won't say.
+pub fn nodeName(buffer: []u8) ?[]const u8 {
+    if (gethostname(buffer.ptr, @intCast(buffer.len)) != 0) {
+        return null;
+    }
+
+    const end = std.mem.indexOfScalar(u8, buffer[0..buffer.len], 0) orelse buffer.len;
+
+    if (end == 0) {
+        return null;
+    }
+
+    return buffer[0..end];
+}
+
 /// `createFolder` creates the folder `path` for its owner alone, unless it
 /// exists.
 pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {

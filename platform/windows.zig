@@ -780,6 +780,59 @@ pub fn createFile(path: [*:0]const u8) error{CreateFailed}!i32 {
     return @bitCast(@as(u32, @truncate(@intFromPtr(handle))));
 }
 
+const file_append_data: DWORD = 0x0004;
+const open_always: DWORD = 4;
+
+/// `openAppend` opens the file at `path` for writing at its end,
+/// creating it when missing. With `FILE_APPEND_DATA` every write lands
+/// at the end regardless of the file pointer, which is the atomic-ish
+/// append the history log wants.
+pub fn openAppend(path: [*:0]const u8) error{OpenFailed}!i32 {
+    var wide_buffer: [path_max]u16 = undefined;
+    const wide = wideOf(&wide_buffer, std.mem.span(path)) catch {
+        return error.OpenFailed;
+    };
+
+    const handle = CreateFileW(
+        wide.ptr,
+        file_append_data,
+        share_read,
+        null,
+        open_always,
+        file_attribute_normal,
+        null,
+    );
+
+    if (handle == invalid_handle) {
+        return error.OpenFailed;
+    }
+
+    return @bitCast(@as(u32, @truncate(@intFromPtr(handle))));
+}
+
+extern "kernel32" fn GetComputerNameW(name: [*]u16, size: *DWORD) BOOL;
+
+/// `nodeName` is the machine's NetBIOS hostname into the caller's
+/// buffer; null when the system won't say.
+pub fn nodeName(buffer: []u8) ?[]const u8 {
+    var wide: [128]u16 = undefined;
+    var size: DWORD = wide.len;
+
+    if (GetComputerNameW(&wide, &size) == 0 or size == 0) {
+        return null;
+    }
+
+    const written = std.unicode.utf16LeToUtf8(buffer, wide[0..size]) catch {
+        return null;
+    };
+
+    if (written == 0) {
+        return null;
+    }
+
+    return buffer[0..written];
+}
+
 pub fn createFolder(path: [*:0]const u8) error{CreateFolderFailed}!void {
     var wide_buffer: [path_max]u16 = undefined;
     const wide = wideOf(&wide_buffer, std.mem.span(path)) catch {

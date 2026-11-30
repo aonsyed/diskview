@@ -46,7 +46,7 @@ exec docker run --rm -t \
         # zig-out, which would not exec here.
         zig build --prefix /tmp/diskview-bin --cache-dir /tmp/zig-cache --global-cache-dir /tmp/zig-global
         DISKVIEW_TEST_BIN=/tmp/diskview-bin/bin/diskview \
-            zig build test --cache-dir /tmp/zig-cache --global-cache-dir /tmp/zig-global
+            zig build test --summary all --cache-dir /tmp/zig-cache --global-cache-dir /tmp/zig-global
         echo "── removal e2e over HTTP ──"
         DISKVIEW_TEST_BIN=/tmp/diskview-bin/bin/diskview sh scripts/test-removal-e2e.sh
         echo "all tests passed"

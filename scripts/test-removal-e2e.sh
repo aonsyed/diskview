@@ -73,6 +73,48 @@ if [ -z "$token" ]; then
     exit 1
 fi
 
+# ── The Config And History Subcommands ──
+#
+# The server's initial scan recorded a history line under the test HOME;
+# `history --json` reads it back, `config` prints resolved paths, and
+# `policy validate` accepts a good file and refuses a bad one.
+
+expected_json="\"root\":\"$root\""
+if ! "$bin" history --json "$root" | grep -qF -- "$expected_json"; then
+    echo "e2e: history --json did not record the fixture root" >&2
+    exit 1
+fi
+
+history_count=$("$bin" history --json "$root" | wc -l | tr -d ' ')
+if [ "$history_count" -lt 1 ]; then
+    echo "e2e: history is empty after a server scan" >&2
+    exit 1
+fi
+
+if ! "$bin" config | grep -q "history.jsonl"; then
+    echo "e2e: config does not mention the history file" >&2
+    exit 1
+fi
+
+printf 'allow tag cache\ndeny path ~/.ollama/**\n' > "$HOME/policy-good.conf"
+if ! "$bin" policy validate "$HOME/policy-good.conf" | grep -q "OK"; then
+    echo "e2e: a valid policy failed validation" >&2
+    exit 1
+fi
+
+printf 'allow nonsense\n' > "$HOME/policy-bad.conf"
+if "$bin" policy validate "$HOME/policy-bad.conf" > /dev/null 2>&1; then
+    echo "e2e: an invalid policy passed validation" >&2
+    exit 1
+fi
+
+# The clean/rm commands exist in the dispatch but land with the cleanup
+# milestone; they must refuse with a clear message and nonzero exit.
+if "$bin" clean --yes > /dev/null 2>&1; then
+    echo "e2e: clean stub should not succeed" >&2
+    exit 1
+fi
+
 # ── A Request Without The Token Refuses ──
 
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${base}/api/remove" \

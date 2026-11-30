@@ -71,6 +71,23 @@ const platform = switch (builtin.os.tag) {
 /// `removal` guards and performs the removals the page asks for.
 const removal = @import("removal.zig");
 
+/// `config` parses the settings and the cleanup policy;
+/// `history_mod` reads and writes the scan-history JSONL log.
+const config = @import("config.zig");
+const history_mod = @import("history.zig");
+
+/// Resolved once in `main` and read everywhere: where this machine keeps
+/// diskview's cache, config and state. Null until then.
+var app_paths: ?config.PathSet = null;
+
+/// The settings from config.conf, loaded once in `main`; defaults until
+/// then.
+var app_settings: config.Settings = .{};
+
+/// The machine's hostname for history lines, captured once in `main`.
+var host_name_buffer: [256]u8 = undefined;
+var host_name: []const u8 = "";
+
 /// A stripped build, such as `zig build release`, has no names for a stack
 /// trace, so it also leaves out the fault handler, which would bring the
 /// stack-trace code and `std.Io` back (about 250 KB), and the signal stack
@@ -111,6 +128,33 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     const arena = arena_state.allocator();
     const args = try init.args.toSlice(arena);
+
+    // Subcommands: `diskview history`, `diskview clean`, and friends.
+    // Anything whose first argument starts with `-` — or an unknown
+    // positional — falls through to the legacy flag parser, so the
+    // server and the headless modes work exactly as before.
+    if (args.len > 1 and args[1].len > 0 and args[1][0] != '-') {
+        const subcommand = args[1];
+
+        if (std.mem.eql(u8, subcommand, "history")) {
+            return cmdHistory(arena, init, args[2..]);
+        }
+
+        if (std.mem.eql(u8, subcommand, "config")) {
+            return cmdConfig(arena, init);
+        }
+
+        if (std.mem.eql(u8, subcommand, "policy")) {
+            return cmdPolicy(arena, init, args[2..]);
+        }
+
+        if (std.mem.eql(u8, subcommand, "clean") or std.mem.eql(u8, subcommand, "rm")) {
+            // M3/M5 wire these; the dispatch exists so the shape of the
+            // CLI is stable from now on.
+            exitWithError("'{s}' is not implemented in this build yet", .{subcommand});
+        }
+    }
+
     const options = try parseArgs(arena, args) orelse {
         // The help was printed.
         return;
@@ -138,8 +182,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // ── Headless ──
 
-    const home = homeDirectory(init) orelse "/tmp";
-    const snapshot_path = try snapshotPath(arena, home, root_path);
+    // Where this machine keeps diskview's files, and the machine's name
+    // for history lines. Both also serve the server mode below.
+    const paths = try pathSetFor(arena, init);
+    app_paths = paths;
+    app_settings = config.Settings.load(
+        arena,
+        try paths.settings_file(arena),
+    ) catch .{};
+    host_name = platform.nodeName(&host_name_buffer) orelse "";
+
+    const snapshot_path = try snapshotPath(arena, paths.cache_dir, root_path);
 
     // `--runonce` answers on stdout and exits: no port, no server, no
     // removal. With `=cache` it answers from the last scan's snapshot
@@ -305,6 +358,21 @@ const help_text = std.fmt.comptimePrint(
     \\is instant.
     \\
     \\Usage: diskview [flags]      then open http://127.0.0.1:8093/
+    \\       diskview <command>    subcommands below
+    \\
+    \\Subcommands:
+    \\
+    \\  history [ROOT]        Size of ROOT over time, from the history log.
+    \\                        Flags: --json, --spark, --last N.
+    \\  config                Where config, policy, history and snapshots
+    \\                        live on this machine, plus current settings.
+    \\  policy validate [F]   Check a policy file parses. Default: the
+    \\                        config folder's policy.conf.
+    \\  clean                 Policy-driven cleanup. Lands with the
+    \\                        cleanup milestone.
+    \\  rm PATH...            Same, for ad-hoc paths.
+    \\
+    \\Flags:
     \\
     \\  --root <path>         Directory to scan. Default: {s}
     \\  -p, --port <port>     Port to listen on, on 127.0.0.1. Default: 8093
@@ -2703,7 +2771,13 @@ fn coordinate(tree: *Tree) void {
     // The full scan replaces the snapshot's tree, which the page shows
     // meanwhile, or without a snapshot, fills the empty root in place.
     const mode: ScanMode = if (tree.snapshot_taken != 0) .staged else .live;
+    const scan_started_ms = monotonicMs();
     const is_scanned = scanFolder(tree, tree.root.load(.acquire), tree.root_path, 0, mode, null);
+
+    if (is_scanned) {
+        recordScanHistory(tree, false, monotonicMs() - scan_started_ms);
+    }
+
     var unsaved_since_ms: ?u64 = if (is_scanned)
         monotonicMs()
     else
@@ -2802,7 +2876,14 @@ fn rescan(tree: *Tree, request: *RescanRequest) bool {
     // second walk of everything already measured, which is most of a home
     // directory when the view widens to the whole disk.
     if (isProperAncestor(request.path, tree.root_path)) {
-        return scanWidening(tree, request.path, request.number);
+        const started_ms = monotonicMs();
+        const widened = scanWidening(tree, request.path, request.number);
+
+        if (widened) {
+            recordScanHistory(tree, false, monotonicMs() - started_ms);
+        }
+
+        return widened;
     }
 
     return scanFolder(tree, folder, path, request.number, .staged, null);
@@ -3243,6 +3324,7 @@ fn onExitSignal(signal: std.posix.SIG) callconv(.c) void {
 /// instead — nothing in the answer names the snapshot, so a script gets
 /// the same shape either way — and a fresh scan saves one for the next.
 fn runOnce(arena: std.mem.Allocator, root_path: [:0]const u8, snapshot_path: [:0]const u8, options: Options) !void {
+    // history recording uses app_paths/app_settings set in `main`.
     installExitHandlers();
 
     const started_ms = monotonicMs();
@@ -3277,6 +3359,8 @@ fn runOnce(arena: std.mem.Allocator, root_path: [:0]const u8, snapshot_path: [:0
     }
 
     const elapsed_ms = monotonicMs() - started_ms;
+
+    recordScanHistory(tree, cached, elapsed_ms);
 
     var body: std.Io.Writer.Allocating = .init(arena);
     const out = &body.writer;
@@ -4383,17 +4467,438 @@ const LinkedFiles = struct {
 
 const snapshot_magic = "diskview snapshot 6\n";
 
+// ─── Subcommands ──────────────────────────────────────────────────────────
+//
+// `diskview history`, `diskview config`, `diskview policy validate` —
+// read-only commands over the files diskview already keeps, plus the
+// dispatch stubs for `clean` and `rm`, which land with the policy
+// engine. Everything here never deletes anything.
+
+fn cmdNotYet(name: []const u8) noreturn {
+    exitWithError("'{s}' lands with the cleanup milestone; it is not in this build yet", .{name});
+}
+
+/// `pathSetFor` resolves where this machine keeps diskview's files:
+/// XDG bases on Linux and macOS (with home fallbacks), %LOCALAPPDATA% /
+/// %APPDATA% on Windows.
+fn pathSetFor(arena: std.mem.Allocator, init: std.process.Init.Minimal) !config.PathSet {
+    const home = homeDirectory(init) orelse "/tmp";
+
+    if (builtin.os.tag == .windows) {
+        const local = platform.variable("LOCALAPPDATA") orelse
+            (try std.fmt.allocPrintSentinel(arena, "{s}\\AppData\\Local", .{home}, 0));
+        const roaming = platform.variable("APPDATA") orelse
+            (try std.fmt.allocPrintSentinel(arena, "{s}\\AppData\\Roaming", .{home}, 0));
+
+        return config.PathSet.resolve(arena, home, local, roaming, local);
+    }
+
+    const xdg_cache = envPosix(init, "XDG_CACHE_HOME") orelse
+        (try std.fmt.allocPrintSentinel(arena, "{s}/.cache", .{home}, 0));
+    const xdg_config = envPosix(init, "XDG_CONFIG_HOME") orelse
+        (try std.fmt.allocPrintSentinel(arena, "{s}/.config", .{home}, 0));
+    const xdg_state = envPosix(init, "XDG_STATE_HOME") orelse
+        (try std.fmt.allocPrintSentinel(arena, "{s}/.local/state", .{home}, 0));
+
+    return config.PathSet.resolve(arena, home, xdg_cache, xdg_config, xdg_state);
+}
+
+fn envPosix(init: std.process.Init.Minimal, name: []const u8) ?[:0]const u8 {
+    if (builtin.os.tag == .windows) {
+        return null;
+    }
+
+    const value = init.environ.getPosix(name) orelse {
+        return null;
+    };
+
+    // An XDG variable must be absolute to count; a relative one is
+    // treated as unset, per the spec.
+    if (value.len == 0 or value[0] != '/') {
+        return null;
+    }
+
+    return value;
+}
+
+/// `recordScanHistory` appends one scan line to the history JSONL: what
+/// this root held at this moment, so `diskview history` can chart it.
+/// A failed append is silent — history must never break a scan.
+fn recordScanHistory(tree: *Tree, cached: bool, elapsed_ms: u64) void {
+    if (!app_settings.history_enabled) {
+        return;
+    }
+
+    const paths = app_paths orelse {
+        return;
+    };
+
+    const root = tree.root.load(.acquire);
+    var host_buf: [256]u8 = undefined;
+    const host = platform.nodeName(&host_buf) orelse "";
+
+    const state_file = paths.history_file(std.heap.page_allocator) catch {
+        return;
+    };
+    defer std.heap.page_allocator.free(state_file);
+
+    history_mod.appendScan(
+        state_file,
+        app_settings.history_rotation_bytes,
+        .{
+            .ts = unixSeconds(),
+            .host = host,
+            .root = tree.root_path,
+            .bytes = root.bytes.load(.monotonic),
+            .apparent = root.apparent.load(.monotonic),
+            .files = root.files_count.load(.monotonic),
+            .entries = tree.entries_scanned.load(.monotonic),
+            .elapsed_ms = elapsed_ms,
+            .cached = cached,
+        },
+    ) catch {};
+}
+
+fn cmdHistory(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
+    var filter_root: ?[]const u8 = null;
+    var as_json = false;
+    var want_spark = false;
+    var last: usize = 0;
+
+    var index: usize = 0;
+
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+
+        if (std.mem.eql(u8, arg, "--json")) {
+            as_json = true;
+        } else if (std.mem.eql(u8, arg, "--spark")) {
+            want_spark = true;
+        } else if (std.mem.eql(u8, arg, "--last")) {
+            index += 1;
+
+            if (index == args.len) {
+                exitWithError("--last needs a number", .{});
+            }
+
+            last = std.fmt.parseInt(usize, args[index], 10) catch {
+                exitWithError("--last takes a number, not '{s}'", .{args[index]});
+            };
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            exitWithError("unknown history flag '{s}'", .{arg});
+        } else {
+            filter_root = arg;
+        }
+    }
+
+    const paths = try pathSetFor(arena, init);
+    const file = try paths.history_file(arena);
+
+    if (filter_root) |raw| {
+        // Whatever form the caller typed, compare against the real path
+        // the way scans recorded it.
+        filter_root = platform.realPath(arena, raw) catch raw;
+    }
+
+    const records_all = history_mod.loadAll(arena, file) catch |err| switch (err) {
+        error.OpenFailed => {
+            printToStderr("diskview: no history yet at {s}\n", .{file});
+            return;
+        },
+        else => return err,
+    };
+    defer history_mod.freeRecords(arena, records_all);
+
+    var scans: std.ArrayList(history_mod.ScanRecord) = .empty;
+    var events: std.ArrayList(history_mod.EventRecord) = .empty;
+
+    for (records_all) |record| {
+        switch (record) {
+            .scan => |scan| {
+                if (filter_root) |root| {
+                    if (!std.mem.eql(u8, scan.root, root)) {
+                        continue;
+                    }
+                }
+                try scans.append(arena, scan);
+            },
+            .event => |event| {
+                if (filter_root) |root| {
+                    if (!std.mem.eql(u8, event.root, root)) {
+                        continue;
+                    }
+                }
+                try events.append(arena, event);
+            },
+        }
+    }
+
+    if (as_json) {
+        var body: std.Io.Writer.Allocating = .init(arena);
+        const w = &body.writer;
+
+        for (scans.items) |scan| {
+            try w.print("{{\"ts\":{d},\"root\":", .{scan.ts});
+            try writeJsonString(w, scan.root);
+            try w.print(",\"bytes\":{d},\"apparent\":{d},\"files\":{d},\"entries\":{d},\"elapsed_ms\":{d},\"cached\":{}}}\n", .{
+                scan.bytes, scan.apparent, scan.files, scan.entries, scan.elapsed_ms, scan.cached,
+            });
+        }
+
+        for (events.items) |event| {
+            try w.print("{{\"ts\":{d},\"event\":", .{event.ts});
+            try writeJsonString(w, event.event);
+            try w.writeAll(",\"root\":");
+            try writeJsonString(w, event.root);
+            try w.print(",\"mode\":", .{});
+            try writeJsonString(w, event.mode);
+            try w.print(",\"count\":{d},\"bytes_freed\":{d}}}\n", .{ event.count, event.bytes_freed });
+        }
+
+        try writeAll(1, body.written());
+        return;
+    }
+
+    // The table: scans with their delta from the previous scan of the
+    // same root, and removal events listed under the table.
+    const shown_scans = if (last == 0) scans.items else scans.items[scans.items.len -| last..];
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const out = &body.writer;
+
+    if (shown_scans.len == 0) {
+        try out.writeAll("no scans recorded yet; run diskview --runonce or the UI first\n");
+        try writeAll(1, body.written());
+        return;
+    }
+
+    try out.writeAll("  when (UTC)          size        delta      files  note\n");
+
+    var previous_bytes: ?u64 = null;
+
+    for (shown_scans) |scan| {
+        try writeUtc(out, scan.ts);
+        try out.writeAll("  ");
+
+        try humanSizeInto(out, scan.bytes);
+
+        if (previous_bytes) |previous| {
+            if (scan.bytes > previous) {
+                try out.writeAll("  ");
+                try humanSizeInto(out, scan.bytes - previous);
+                try out.writeAll(" up   ");
+            } else if (scan.bytes < previous) {
+                try out.writeAll("  ");
+                try humanSizeInto(out, previous - scan.bytes);
+                try out.writeAll(" down ");
+            } else {
+                try out.writeAll("  (same)      ");
+            }
+        } else {
+            try out.writeAll("              ");
+        }
+
+        try out.print("  {d:>9}  {s}{s}\n", .{
+            scan.files,
+            if (scan.cached) "snapshot" else "",
+            if (scan.files == 0) " (empty)" else "",
+        });
+
+        previous_bytes = scan.bytes;
+    }
+
+    if (events.items.len > 0) {
+        try out.writeAll("\n  removals:\n");
+
+        for (events.items) |event| {
+            try out.writeAll("  ");
+            try writeUtc(out, event.ts);
+            try out.print("  {s} of {d} paths · ", .{ event.mode, event.count });
+            try humanSizeInto(out, event.bytes_freed);
+            try out.print(" freed ({s})\n", .{event.root});
+        }
+    }
+
+    if (want_spark) {
+        try out.writeAll("\n  size over time:  ");
+        try writeSpark(out, shown_scans);
+        try out.writeByte('\n');
+    }
+
+    try writeAll(1, body.written());
+}
+
+/// `writeUtc` renders unix seconds as YYYY-MM-DD HH:MM, always in UTC:
+/// a history table that guesses timezones on a server lies; one that
+/// says UTC is at least consistent.
+fn writeUtc(out: *std.Io.Writer, ts: i64) !void {
+    const seconds: u64 = if (ts < 0) 0 else @intCast(ts);
+
+    const epoch_secs = std.time.epoch.EpochSeconds{ .secs = seconds };
+    const epoch_day = epoch_secs.getEpochDay();
+    const day_seconds = epoch_secs.getDaySeconds();
+    const year_day = epoch_day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+
+    try out.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        day_seconds.getHoursIntoDay(),
+        day_seconds.getMinutesIntoHour(),
+    });
+}
+
+fn humanSizeInto(out: *std.Io.Writer, value: u64) !void {
+    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
+
+    var size: f64 = @floatFromInt(value);
+    var unit: usize = 0;
+
+    while (size >= 1024 and unit < units.len - 1) {
+        size /= 1024;
+        unit += 1;
+    }
+
+    if (unit == 0) {
+        try out.print("{d} B", .{value});
+    } else {
+        try out.print("{d:.1} {s}", .{ size, units[unit] });
+    }
+}
+
+/// `writeSpark` renders the sizes as a Unicode bar line: one block per
+/// scan, scaled between the smallest and the largest.
+fn writeSpark(out: *std.Io.Writer, scans: []const history_mod.ScanRecord) !void {
+    const blocks = [_][]const u8{ "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
+
+    if (scans.len == 0) {
+        return;
+    }
+
+    var min: u64 = std.math.maxInt(u64);
+    var max: u64 = 0;
+
+    for (scans) |scan| {
+        min = @min(min, scan.bytes);
+        max = @max(max, scan.bytes);
+    }
+
+    for (scans) |scan| {
+        var level: usize = 0;
+
+        if (max > min) {
+            const scaled = (scan.bytes - min) * (blocks.len - 1) / (max - min);
+            level = @intCast(scaled);
+        }
+
+        try out.writeAll(blocks[level]);
+    }
+}
+
+fn cmdConfig(arena: std.mem.Allocator, init: std.process.Init.Minimal) !void {
+    const paths = try pathSetFor(arena, init);
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const out = &body.writer;
+
+    try out.writeAll("home:        ");
+    try out.writeAll(paths.home);
+    try out.writeByte('\n');
+
+    try out.writeAll("cache:       ");
+    try out.writeAll(paths.cache_dir);
+    try out.writeAll("  (snapshots)\n");
+
+    try out.writeAll("config:      ");
+    try out.writeAll(paths.config_dir);
+    try out.writeAll("  (config.conf, policy.conf)\n");
+
+    try out.writeAll("state:       ");
+    try out.writeAll(paths.state_dir);
+    try out.writeAll("  (history.jsonl, clean.lock)\n");
+
+    const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
+    try out.print("\nsettings:    clean mode {s}, min age {d}d, history {}, rotation {d} MiB\n", .{
+        @tagName(settings.clean_mode),
+        settings.clean_min_age_seconds / 86400,
+        settings.history_enabled,
+        settings.history_rotation_bytes / (1024 * 1024),
+    });
+
+    const policy_path = try paths.policy_file(arena);
+    const loaded = config.Policy.load(arena, policy_path, paths.home) catch |err| switch (err) {
+        error.OpenFailed => null,
+        error.BadConfig => {
+            try out.print("policy:      {s} — FAILED TO PARSE, clean refuses to run\n", .{policy_path});
+            try writeAll(1, body.written());
+            return;
+        },
+        else => return err,
+    };
+
+    if (loaded) |policy| {
+        try out.print("policy:      {s} — {d} allow tags, {d} allow paths, {d} deny tags, {d} deny paths\n", .{
+            policy_path,
+            policy.allow_tags.len,
+            policy.allow_paths.len,
+            policy.deny_tags.len,
+            policy.deny_paths.len,
+        });
+    } else {
+        try out.print("policy:      {s} — none; the built-in default allows cache and build tags only\n", .{policy_path});
+    }
+
+    try writeAll(1, body.written());
+}
+
+fn cmdPolicy(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
+    if (args.len == 0 or !std.mem.eql(u8, args[0], "validate")) {
+        exitWithError("usage: diskview policy validate [FILE]", .{});
+    }
+
+    const paths = try pathSetFor(arena, init);
+    const file = if (args.len > 1) args[1] else try paths.policy_file(arena);
+
+    const policy = config.Policy.load(arena, file, paths.home) catch |err| switch (err) {
+        error.OpenFailed => {
+            printToStderr("diskview: no policy file at {s}\n", .{file});
+            std.process.exit(1);
+        },
+        error.BadConfig => {
+            printToStderr("diskview: policy {s} is invalid; clean will refuse to run\n", .{file});
+            std.process.exit(1);
+        },
+        else => return err,
+    };
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const out = &body.writer;
+
+    try out.print("{s}: OK — {d} allow tags, {d} allow paths, {d} deny tags, {d} deny paths, mode {s}, min age {d}d\n", .{
+        file,
+        policy.allow_tags.len,
+        policy.allow_paths.len,
+        policy.deny_tags.len,
+        policy.deny_paths.len,
+        @tagName(policy.mode),
+        policy.min_age_seconds / 86400,
+    });
+
+    try writeAll(1, body.written());
+}
+
 fn snapshotPath(
     allocator: std.mem.Allocator,
-    home: []const u8,
+    cache_dir: []const u8,
     root_path: []const u8,
 ) ![:0]const u8 {
     const hash = std.hash.Wyhash.hash(0, root_path);
 
     return std.fmt.allocPrintSentinel(
         allocator,
-        "{s}/.cache/diskview/{x:0>16}.snapshot",
-        .{ home, hash },
+        "{s}/{x:0>16}.snapshot",
+        .{ cache_dir, hash },
         0,
     );
 }

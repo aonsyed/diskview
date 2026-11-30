@@ -1,0 +1,478 @@
+//! Scan history: an append-only JSONL record of every completed scan and
+//! removal batch, one line per event, so disk usage over time can be
+//! charted and a cleanup can be audited after the fact.
+//!
+//! File: $XDG_STATE_HOME/diskview/history.jsonl (fallback
+//! ~/.local/state/diskview/), soft-rotated to history.jsonl.1 when it
+//! passes the configured size. Every line is one of:
+//!
+//!   {"ts":…,"host":…,"root":…,"bytes":…,"apparent":…,"files":…,
+//!    "entries":…,"elapsed_ms":…,"cached":…}
+//!   {"ts":…,"event":"clean","host":…,"root":…,"mode":…,"count":…,
+//!    "bytes_freed":…}
+//!
+//! Lines are written with the same escaping rule as everywhere else
+//! (invalid UTF-8 becomes U+FFFD), and read back with a fixed-order
+//! extractor: the writer is ours, so field order is known. A line that
+//! has lost structure — a torn final write — is skipped.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+/// The same platform switch `main.zig` makes; the imports are the same
+/// files either way.
+const platform = switch (builtin.os.tag) {
+    .linux => @import("platform/linux.zig"),
+    .macos => @import("platform/macos.zig"),
+    .windows => @import("platform/windows.zig"),
+    else => @compileError("diskview runs on Linux, macOS and Windows"),
+};
+
+pub const ScanRecord = struct {
+    ts: i64,
+    host: []const u8,
+    root: []const u8,
+    bytes: u64,
+    apparent: u64,
+    files: u64,
+    entries: u64,
+    elapsed_ms: u64,
+    cached: bool,
+};
+
+pub const EventRecord = struct {
+    ts: i64,
+    host: []const u8,
+    event: []const u8, // "clean" or "rm"
+    root: []const u8,
+    mode: []const u8, // "trash" or "permanent"
+    count: u64,
+    bytes_freed: u64,
+};
+
+/// One parsed history line, either kind. Strings are owned by the
+/// allocator passed to `parseLine` / `loadAll`.
+pub const Record = union(enum) {
+    scan: ScanRecord,
+    event: EventRecord,
+};
+
+/// Appends one scan record as a JSONL line.
+pub fn appendScan(state_file: [:0]const u8, rotation_bytes: u64, record: ScanRecord) !void {
+    var body: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer body.deinit();
+    const w = &body.writer;
+
+    try w.writeAll("{\"ts\":");
+    try w.print("{d}", .{record.ts});
+    try w.writeAll(",\"host\":");
+    try writeEscaped(w, record.host);
+    try w.writeAll(",\"root\":");
+    try writeEscaped(w, record.root);
+    try w.print(",\"bytes\":{d},\"apparent\":{d},\"files\":{d},\"entries\":{d},\"elapsed_ms\":{d},\"cached\":{}}}\n", .{
+        record.bytes,
+        record.apparent,
+        record.files,
+        record.entries,
+        record.elapsed_ms,
+        record.cached,
+    });
+
+    try appendLine(state_file, rotation_bytes, body.written());
+}
+
+/// Appends one removal-batch record.
+pub fn appendEvent(state_file: [:0]const u8, rotation_bytes: u64, record: EventRecord) !void {
+    var body: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer body.deinit();
+    const w = &body.writer;
+
+    try w.writeAll("{\"ts\":");
+    try w.print("{d}", .{record.ts});
+    try w.writeAll(",\"event\":");
+    try writeEscaped(w, record.event);
+    try w.writeAll(",\"host\":");
+    try writeEscaped(w, record.host);
+    try w.writeAll(",\"root\":");
+    try writeEscaped(w, record.root);
+    try w.writeAll(",\"mode\":");
+    try writeEscaped(w, record.mode);
+    try w.print(",\"count\":{d},\"bytes_freed\":{d}}}\n", .{ record.count, record.bytes_freed });
+
+    try appendLine(state_file, rotation_bytes, body.written());
+}
+
+/// Appends pre-rendered JSONL bytes after rotating the file if it has
+/// grown past the soft limit.
+fn appendLine(state_file: [:0]const u8, rotation_bytes: u64, line: []const u8) !void {
+    rotateIfNeeded(state_file, rotation_bytes);
+
+    const fd = try platform.openAppend(state_file);
+    defer platform.close(fd);
+
+    var written: usize = 0;
+    while (written < line.len) {
+        written += try platform.write(fd, line[written..]);
+    }
+}
+
+fn rotateIfNeeded(state_file: [:0]const u8, rotation_bytes: u64) void {
+    const status = platform.statPath(state_file) orelse {
+        return; // No file yet: nothing to rotate.
+    };
+
+    if (status.size < rotation_bytes) {
+        return;
+    }
+
+    const rotated = std.fmt.allocPrintSentinel(
+        std.heap.page_allocator,
+        "{s}.1",
+        .{state_file},
+        0,
+    ) catch {
+        return;
+    };
+    defer std.heap.page_allocator.free(rotated);
+
+    // A failed rotation only means this line lands in a slightly larger
+    // file; the next append tries again.
+    platform.rename(state_file, rotated) catch {};
+}
+
+/// JSON string escaping for history lines: quotes, backslashes and
+/// control characters escaped; invalid UTF-8 bytes become U+FFFD, the
+/// same rule the page's names follow.
+fn writeEscaped(w: *std.Io.Writer, bytes: []const u8) !void {
+    try w.writeByte('"');
+
+    var index: usize = 0;
+    var bad: [3]u8 = .{ 0xEF, 0xBF, 0xBD };
+
+    while (index < bytes.len) {
+        const byte = bytes[index];
+
+        switch (byte) {
+            '"' => {
+                try w.writeAll("\\\"");
+                index += 1;
+            },
+            '\\' => {
+                try w.writeAll("\\\\");
+                index += 1;
+            },
+            '\n' => {
+                try w.writeAll("\\n");
+                index += 1;
+            },
+            '\r' => {
+                try w.writeAll("\\r");
+                index += 1;
+            },
+            '\t' => {
+                try w.writeAll("\\t");
+                index += 1;
+            },
+            else => {
+                if (byte < 0x20) {
+                    try w.print("\\u{x:0>4}", .{byte});
+                    index += 1;
+                    continue;
+                }
+
+                if (byte < 0x80) {
+                    try w.writeByte(byte);
+                    index += 1;
+                    continue;
+                }
+
+                // A multi-byte sequence is copied whole when it is valid
+                // UTF-8, else one replacement character replaces the one
+                // bad lead byte.
+                const length = std.unicode.utf8ByteSequenceLength(byte) catch {
+                    try w.writeAll(&bad);
+                    index += 1;
+                    continue;
+                };
+
+                if (index + length > bytes.len or
+                    !std.unicode.utf8ValidateSlice(bytes[index .. index + length]))
+                {
+                    try w.writeAll(&bad);
+                    index += 1;
+                    continue;
+                }
+
+                try w.writeAll(bytes[index .. index + length]);
+                index += length;
+            },
+        }
+    }
+
+    try w.writeByte('"');
+}
+
+// ── Reading ──
+
+/// Parses one history line into an owned record, or null for a line
+/// that has lost structure (a torn final write).
+pub fn parseLine(allocator: std.mem.Allocator, line: []const u8) !?Record {
+    const ts = extractInt(line, "\"ts\":") orelse {
+        return null;
+    };
+    const host = (try extractString(allocator, line, "\"host\":")) orelse {
+        return null;
+    };
+
+    if (std.mem.indexOf(u8, line, "\"event\":") != null) {
+        const event = (try extractString(allocator, line, "\"event\":")) orelse {
+            return null;
+        };
+        const mode = (try extractString(allocator, line, "\"mode\":")) orelse "";
+        const root = (try extractString(allocator, line, "\"root\":")) orelse "";
+
+        return .{ .event = .{
+            .ts = @intCast(ts),
+            .host = host,
+            .event = event,
+            .root = root,
+            .mode = mode,
+            .count = extractInt(line, "\"count\":") orelse 0,
+            .bytes_freed = extractInt(line, "\"bytes_freed\":") orelse 0,
+        } };
+    }
+
+    const root = (try extractString(allocator, line, "\"root\":")) orelse {
+        return null;
+    };
+
+    return .{ .scan = .{
+        .ts = @intCast(ts),
+        .host = host,
+        .root = root,
+        .bytes = extractInt(line, "\"bytes\":") orelse 0,
+        .apparent = extractInt(line, "\"apparent\":") orelse 0,
+        .files = extractInt(line, "\"files\":") orelse 0,
+        .entries = extractInt(line, "\"entries\":") orelse 0,
+        .elapsed_ms = extractInt(line, "\"elapsed_ms\":") orelse 0,
+        .cached = extractBool(line, "\"cached\":") orelse false,
+    } };
+}
+
+fn extractInt(line: []const u8, key: []const u8) ?u64 {
+    const at = std.mem.indexOf(u8, line, key) orelse {
+        return null;
+    };
+    const rest = line[at + key.len ..];
+
+    var end: usize = 0;
+    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
+
+    if (end == 0) {
+        return null;
+    }
+
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
+}
+
+fn extractBool(line: []const u8, key: []const u8) ?bool {
+    const at = std.mem.indexOf(u8, line, key) orelse {
+        return null;
+    };
+    const rest = line[at + key.len ..];
+
+    if (std.mem.startsWith(u8, rest, "true")) {
+        return true;
+    }
+    if (std.mem.startsWith(u8, rest, "false")) {
+        return false;
+    }
+    return null;
+}
+
+/// Reads the string value at `key` into an owned allocation. The writer
+/// only ever emits the escapes handled here.
+fn extractString(allocator: std.mem.Allocator, line: []const u8, key: []const u8) !?[]const u8 {
+    const at = std.mem.indexOf(u8, line, key) orelse {
+        return null;
+    };
+    var rest = line[at + key.len ..];
+
+    if (rest.len == 0 or rest[0] != '"') {
+        return null;
+    }
+    rest = rest[1..];
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var index: usize = 0;
+
+    while (index < rest.len) {
+        const byte = rest[index];
+
+        if (byte == '"') {
+            return try out.toOwnedSlice(allocator);
+        }
+
+        if (byte == '\\' and index + 1 < rest.len) {
+            const esc = rest[index + 1];
+            switch (esc) {
+                '"' => try out.append(allocator, '"'),
+                '\\' => try out.append(allocator, '\\'),
+                'n' => try out.append(allocator, '\n'),
+                'r' => try out.append(allocator, '\r'),
+                't' => try out.append(allocator, '\t'),
+                'u' => {
+                    if (index + 6 <= rest.len) {
+                        const code = std.fmt.parseInt(u21, rest[index + 2 .. index + 6], 16) catch 0xFFFD;
+                        var encoded: [4]u8 = undefined;
+                        const length = std.unicode.utf8Encode(code, &encoded) catch blk: {
+                            encoded[0] = 0xEF;
+                            encoded[1] = 0xBF;
+                            encoded[2] = 0xBD;
+                            break :blk 3;
+                        };
+                        try out.appendSlice(allocator, encoded[0..length]);
+                        index += 6;
+                        continue;
+                    }
+                    try out.append(allocator, esc);
+                },
+                else => try out.append(allocator, esc),
+            }
+            index += 2;
+            continue;
+        }
+
+        try out.append(allocator, byte);
+        index += 1;
+    }
+
+    return null; // Unterminated string: a torn line, skipped.
+}
+
+/// Reads every record from the history file, oldest first. Torn or
+/// malformed lines are skipped; each returned record is owned by the
+/// allocator. A missing file returns an empty slice.
+pub fn loadAll(allocator: std.mem.Allocator, path: [:0]const u8) ![]Record {
+    const contents = platform.mapFile(path) catch |err| {
+        return err;
+    };
+    defer platform.unmapFile(contents);
+
+    var records: std.ArrayList(Record) = .empty;
+    errdefer records.deinit(allocator);
+
+    var lines = std.mem.splitScalar(u8, contents, '\n');
+
+    while (lines.next()) |line| {
+        if (line.len == 0) {
+            continue;
+        }
+        if (try parseLine(allocator, line)) |record| {
+            try records.append(allocator, record);
+        }
+    }
+
+    return records.toOwnedSlice(allocator);
+}
+
+pub fn freeRecords(allocator: std.mem.Allocator, records: []Record) void {
+    for (records) |record| {
+        switch (record) {
+            .scan => |scan| {
+                allocator.free(scan.host);
+                allocator.free(scan.root);
+            },
+            .event => |event| {
+                allocator.free(event.host);
+                allocator.free(event.event);
+                allocator.free(event.root);
+                allocator.free(event.mode);
+            },
+        }
+    }
+    allocator.free(records);
+}
+
+// ── Tests ──
+
+const testing = std.testing;
+
+test "parse line: scan record round trip" {
+    const line = "{\"ts\":1700000000,\"host\":\"box\",\"root\":\"/home/u\"," ++
+        "\"bytes\":123456,\"apparent\":111111,\"files\":42,\"entries\":99," ++
+        "\"elapsed_ms\":250,\"cached\":false}";
+
+    const record = (try parseLine(testing.allocator, line)) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer freeRecords(testing.allocator, @constCast(&[_]Record{record})[0..1]);
+
+    switch (record) {
+        .scan => |scan| {
+            try testing.expectEqual(@as(i64, 1700000000), scan.ts);
+            try testing.expectEqualStrings("box", scan.host);
+            try testing.expectEqualStrings("/home/u", scan.root);
+            try testing.expectEqual(@as(u64, 123456), scan.bytes);
+            try testing.expectEqual(@as(u64, 99), scan.entries);
+            try testing.expect(scan.cached == false);
+        },
+        .event => return error.TestUnexpectedResult,
+    }
+}
+
+test "parse line: event record round trip" {
+    const line = "{\"ts\":1700000001,\"event\":\"clean\",\"host\":\"box\"," ++
+        "\"root\":\"/\",\"mode\":\"trash\",\"count\":3,\"bytes_freed\":999}";
+
+    const record = (try parseLine(testing.allocator, line)) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer freeRecords(testing.allocator, @constCast(&[_]Record{record})[0..1]);
+
+    switch (record) {
+        .event => |event| {
+            try testing.expectEqualStrings("clean", event.event);
+            try testing.expectEqualStrings("trash", event.mode);
+            try testing.expectEqual(@as(u64, 3), event.count);
+            try testing.expectEqual(@as(u64, 999), event.bytes_freed);
+        },
+        .scan => return error.TestUnexpectedResult,
+    }
+}
+
+test "parse line: torn and garbage lines yield null" {
+    try testing.expect((try parseLine(testing.allocator, "")) == null);
+    try testing.expect((try parseLine(testing.allocator, "{\"ts\":")) == null);
+    try testing.expect((try parseLine(testing.allocator, "not json at all")) == null);
+    try testing.expect((try parseLine(testing.allocator, "{\"ts\":123,\"host\":\"x\",\"root\":")) == null);
+}
+
+test "escape: quotes, backslashes, control bytes, bad utf8" {
+    var body: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer body.deinit();
+
+    try writeEscaped(&body.writer, "a\"b\\c\nd\x01é\xffx");
+
+    try testing.expectEqualStrings(
+        "\"a\\\"b\\\\c\\nd\\u0001\xc3\xa9\u{FFFD}x\"",
+        body.written(),
+    );
+}
+
+test "parse line: escaped path round trip" {
+    const line = "{\"ts\":1,\"host\":\"h\",\"root\":\"/home/u/my “weird” dir\"," ++
+        "\"bytes\":1,\"apparent\":1,\"files\":0,\"entries\":0,\"elapsed_ms\":0,\"cached\":false}";
+
+    const record = (try parseLine(testing.allocator, line)) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer freeRecords(testing.allocator, @constCast(&[_]Record{record})[0..1]);
+
+    switch (record) {
+        .scan => |scan| try testing.expectEqualStrings("/home/u/my “weird” dir", scan.root),
+        .event => return error.TestUnexpectedResult,
+    }
+}
