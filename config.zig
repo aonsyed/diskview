@@ -84,6 +84,9 @@ pub const PathSet = struct {
 
 pub const CleanMode = enum { trash, permanent };
 
+/// One user-defined folder name and the tag it gets.
+pub const ClassifyName = struct { name: []const u8, tag_index: u8 };
+
 /// The tag count, for the per-tag age table. classify.zig owns the
 /// names; config.zig only needs how many there are.
 pub const tag_count = 11;
@@ -112,6 +115,10 @@ pub const Settings = struct {
     /// [ages] — per-tag minimum age in seconds, 0 = unset (the general
     /// min-age applies). Indexed by classify tag.
     tag_ages: [tag_count]u32 = @splat(0),
+
+    // [classify]
+    /// Folder names the user tags by hand: `[classify] cache = mycache`.
+    classify_names: []const ClassifyName = &.{},
 
     // [history]
     history_enabled: bool = true,
@@ -175,6 +182,7 @@ pub fn parseSettings(allocator: std.mem.Allocator, contents: []const u8) !Settin
 
     var skip_list: std.ArrayList([]const u8) = .empty;
     var hosts_list: std.ArrayList([]const u8) = .empty;
+    var classify_list: std.ArrayList(ClassifyName) = .empty;
 
     var section: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, contents, '\n');
@@ -200,7 +208,8 @@ pub fn parseSettings(allocator: std.mem.Allocator, contents: []const u8) !Settin
         else
             try std.fmt.allocPrint(std.heap.page_allocator, "{s}", .{key});
         const repeatable = (section != null and std.mem.eql(u8, section.?, "scan") and std.mem.eql(u8, key, "skip")) or
-            (section != null and std.mem.eql(u8, section.?, "server") and std.mem.eql(u8, key, "allow-host"));
+            (section != null and std.mem.eql(u8, section.?, "server") and std.mem.eql(u8, key, "allow-host")) or
+            (section != null and std.mem.eql(u8, section.?, "classify"));
         if (seen.contains(full_key) and !repeatable) {
             std.heap.page_allocator.free(full_key);
             return error.BadConfig;
@@ -264,6 +273,18 @@ pub fn parseSettings(allocator: std.mem.Allocator, contents: []const u8) !Settin
                     continue;
                 }
             }
+            if (std.mem.eql(u8, sec, "classify")) {
+                // Every key is a tag name; the value lists folder names.
+                const tag_index = tagIndexByName(key) orelse return error.BadConfig;
+                var names = std.mem.tokenizeAny(u8, value, ", \t");
+                while (names.next()) |name_raw| {
+                    try classify_list.append(allocator, .{
+                        .name = try allocator.dupe(u8, name_raw),
+                        .tag_index = tag_index,
+                    });
+                }
+                continue;
+            }
             if (std.mem.eql(u8, sec, "ages")) {
                 const tag_index = tagIndexByName(key) orelse return error.BadConfig;
                 const days = parseAgeDays(value) orelse return error.BadConfig;
@@ -297,6 +318,7 @@ pub fn parseSettings(allocator: std.mem.Allocator, contents: []const u8) !Settin
 
     settings.scan_skip = try skip_list.toOwnedSlice(allocator);
     settings.server_allow_hosts = try hosts_list.toOwnedSlice(allocator);
+    settings.classify_names = try classify_list.toOwnedSlice(allocator);
 
     return settings;
 }
@@ -348,7 +370,7 @@ pub fn checkSettings(allocator: std.mem.Allocator, contents: []const u8) ![]cons
 
         var is_known = false;
         if (section) |sec| {
-            if (std.mem.eql(u8, sec, "ages")) {
+            if (std.mem.eql(u8, sec, "ages") or std.mem.eql(u8, sec, "classify")) {
                 is_known = tagIndexByName(key) != null;
             } else {
                 const full_key = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ sec, key });

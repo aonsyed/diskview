@@ -172,7 +172,88 @@ const name_rules = [_]NameRule{
     .{ .name = "Movies", .tag = .media },
     .{ .name = "Videos", .tag = .media },
     .{ .name = "Games", .tag = .media },
+
+    // ── Package-manager stores and tool caches beyond the first table ──
+    .{ .name = ".m2", .tag = .cache },
+    .{ .name = ".npm", .tag = .cache },
+    .{ .name = ".yarn", .tag = .cache },
+    .{ .name = ".bun", .tag = .cache },
+    .{ .name = ".deno", .tag = .cache },
+    .{ .name = ".eslintcache", .tag = .cache },
+    .{ .name = ".stylelintcache", .tag = .cache },
+    .{ .name = "coverage", .tag = .build },
+    .{ .name = ".nyc_output", .tag = .build },
+    .{ .name = "elm-stuff", .tag = .build },
+    .{ .name = "_build", .tag = .build },
+    .{ .name = ".stack-work", .tag = .build },
+    .{ .name = "Temp", .tag = .cache },
+    .{ .name = "INetCache", .tag = .cache },
+    .{ .name = ".cargo", .tag = .cache },
 };
+
+/// `manifest_names` are the files that prove a folder is a project: a
+/// `build` or `target` beside one of them is build output, and without
+/// one it's a folder that merely happens to be named that.
+pub const manifest_names = [_][]const u8{
+    "Cargo.toml",   "package.json",  "go.mod",       "pom.xml",
+    "build.gradle", "Makefile",      "CMakeLists.txt", "pyproject.toml",
+    "setup.py",     "Gemfile",       "mix.exs",      "composer.json",
+    "build.zig",    "meson.build",   "pubspec.yaml", "Package.swift",
+};
+
+/// `needs_manifest` tells whether a folder name claims `build` only
+/// when a manifest sits beside it. The generic names do; the
+/// tool-specific ones (`DerivedData`, `.turbo`) speak for themselves.
+pub fn needsManifest(name: []const u8) bool {
+    const generic = [_][]const u8{ "build", "target", "dist", "_build" };
+    for (generic) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `isManifest` tells whether `name` is a project manifest — a file, or
+/// an Xcode or Visual Studio project folder.
+pub fn isManifest(name: []const u8) bool {
+    for (manifest_names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) {
+            return true;
+        }
+    }
+    return std.mem.endsWith(u8, name, ".xcodeproj") or
+        std.mem.endsWith(u8, name, ".xcworkspace") or
+        std.mem.endsWith(u8, name, ".sln") or
+        std.mem.endsWith(u8, name, ".csproj");
+}
+
+/// The marker file that names a cache directory regardless of what the
+/// folder is called; see `cacheDirTagged`.
+pub const cachedir_tag = "CACHEDIR.TAG";
+
+// ── User-Defined Names ──
+
+/// Folder names the config file adds: `[classify] cache = mycache,
+/// scratch` tags those exact names. Empty until `main` loads the file.
+pub const UserName = struct { name: []const u8, tag: Tag };
+
+var user_names: []const UserName = &.{};
+
+pub fn setUserNames(names: []const UserName) void {
+    user_names = names;
+}
+
+/// `userTagFor` answers the tag the config file gives `name`, if any.
+/// It wins over the built-in tables.
+pub fn userTagFor(name: []const u8) ?Tag {
+    for (user_names) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) {
+            return entry.tag;
+        }
+    }
+    return null;
+}
 
 /// File-suffix rules: a *file* whose name ends with these gets the tag
 /// regardless of its parent's kind.

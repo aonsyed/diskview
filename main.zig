@@ -189,6 +189,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         arena,
         try paths.settings_file(arena),
     ) catch .{};
+    applyClassifyNames(arena, &app_settings);
     host_name = platform.nodeName(&host_name_buffer) orelse "";
 
     const options = try parseArgs(arena, args, &app_settings) orelse {
@@ -844,6 +845,9 @@ const Node = struct {
     own_mtime: u32 = 0,
     own_bytes: u64 = 0,
     own_apparent: u64 = 0,
+
+    /// Levels below the root, for `[scan] max-depth`.
+    depth: u16 = 0,
 
     comptime {
     // The tag byte fits the struct's existing alignment padding, so the
@@ -4056,6 +4060,13 @@ const Worker = struct {
                         }
                     }
 
+                    // Deeper than `[scan] max-depth` asks: shown, never
+                    // read, like a skip-list folder.
+                    if (scan_max_depth > 0 and folder.depth + 1 > scan_max_depth) {
+                        _ = worker.addChild(folder, name, .skipped, 0, 0);
+                        continue;
+                    }
+
                     pending.bytes += worker.addSubfolder(folder, name, status);
                     pending.mtime = @max(pending.mtime, status.mtime);
                 } else {
@@ -4313,6 +4324,7 @@ const Worker = struct {
             .own_mtime = old.own_mtime,
             .own_bytes = old.own_bytes,
             .own_apparent = old.own_apparent,
+            .depth = old.depth,
         }, name) catch {
             return null;
         };
@@ -4354,6 +4366,7 @@ const Worker = struct {
         child.node.own_mtime = status.mtime;
         child.node.own_bytes = bytes;
         child.node.own_apparent = apparent;
+        child.node.depth = parent.depth + 1;
 
         const item: WorkItem = .{ .folder = child.node, .predecessor = child.predecessor };
 
@@ -4771,6 +4784,7 @@ fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const
 
     const paths = try pathSetFor(arena, init);
     const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
+    applyClassifyNames(arena, &settings);
     const mode: config.CleanMode = if (permanent) .permanent else settings.clean_mode;
 
     // The deny half of the policy applies to `rm` too: a path the policy
@@ -5091,6 +5105,24 @@ fn effectivePolicy(
     return .{ .policy = user, .path = policy_path, .floor_applied = false };
 }
 
+/// `applyClassifyNames` hands the config's `[classify]` names to the
+/// classifier, which consults them before its own tables.
+fn applyClassifyNames(arena: std.mem.Allocator, settings: *const config.Settings) void {
+    if (settings.classify_names.len == 0) {
+        return;
+    }
+
+    const names = arena.alloc(classify.UserName, settings.classify_names.len) catch {
+        return;
+    };
+
+    for (settings.classify_names, names) |entry, *slot| {
+        slot.* = .{ .name = entry.name, .tag = classify.Tag.fromInt(entry.tag_index) };
+    }
+
+    classify.setUserNames(names);
+}
+
 /// `recordScanHistory` appends one scan line to the history JSONL: what
 /// this root held at this moment, so `diskview history` can chart it.
 /// A failed append is silent — history must never break a scan.
@@ -5158,7 +5190,7 @@ fn classifyTree(tree: *Tree) void {
         if (kind == .directory or kind == .file) {
             const name = node.name();
             const own = if (kind == .directory)
-                classify.tagForFolder(name)
+                classify.userTagFor(name) orelse classify.tagForFolder(name)
             else
                 classify.tagForFile(name);
 
@@ -5520,6 +5552,7 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
 
     const paths = try pathSetFor(arena, init);
     const settings = config.Settings.load(arena, try paths.settings_file(arena)) catch config.Settings{};
+    applyClassifyNames(arena, &settings);
 
     const mode: config.CleanMode = if (permanent) .permanent else settings.clean_mode;
 
@@ -5838,16 +5871,26 @@ const CandidateBuilder = struct {
 
             if (frame.node != root) {
                 const never = classify.neverTouch(frame.path);
-                const tags_match = if (tags_filter) |tf| tagsContain(tf, tag.name()) else true;
+                const tags_match = if (tags_filter) |tf| tagsContain(tf, tag.name()) or (cacheDirTagged(builder.arena, frame.path) and tagsContain(tf, "cache")) else true;
 
-                // The gate for this candidate: the command line's
-                // --min-age when given, else the tag's own [ages] gate,
-                // else the general min-age. A node's mtime is the newest
-                // write anywhere inside it (the scan fetch-maxes
-                // upward), so one recent file keeps the whole folder. A
-                // folder with no date at all is not provably old, and
-                // old is what min-age asks for.
-                const min_age_seconds = cli_min_age orelse settings.minAgeFor(@intFromEnum(tag));
+                // The tag as the cleanup engine sees it: a folder that
+                // carries a CACHEDIR.TAG marker is a cache whatever its
+                // name says, and a generically named build folder is
+                // build output only beside a project manifest.
+                var effective = tag;
+                var rule_tag = tag.name();
+                var proven = true;
+
+                if (!effective.auto_cleanable() and cacheDirTagged(builder.arena, frame.path)) {
+                    effective = .cache;
+                    rule_tag = "cachedir.tag";
+                }
+
+                if (effective.auto_cleanable() and classify.needsManifest(baseName(frame.path))) {
+                    proven = hasManifest(builder.arena, parentPath(frame.path) orelse frame.path);
+                }
+
+                const min_age_seconds = cli_min_age orelse settings.minAgeFor(@intFromEnum(effective));
                 const old_enough = if (min_age_seconds == 0)
                     true
                 else blk: {
@@ -5856,15 +5899,15 @@ const CandidateBuilder = struct {
                     break :blk (now_seconds - newest) >= min_age_seconds;
                 };
 
-                if (!never and old_enough and tag.auto_cleanable() and tags_match and policy.allows(frame.path, tag.name())) {
+                if (!never and proven and old_enough and effective.auto_cleanable() and tags_match and policy.allows(frame.path, effective.name())) {
                     const owner = probe.ownerFor(builder.arena, frame.path) catch null;
                     const busy = if (owner) |o| probe.ownerBusy(o) else false;
 
                     try candidates.append(builder.arena, .{
                         .path = try builder.arena.dupe(u8, frame.path),
                         .bytes = frame.node.bytes.load(.monotonic),
-                        .tag = tag, .owner_busy = busy,
-                        .rule = try std.fmt.allocPrint(builder.arena, "tag:{s}", .{tag.name()}),
+                        .tag = effective, .owner_busy = busy,
+                        .rule = try std.fmt.allocPrint(builder.arena, "{s}:{s}", .{ if (std.mem.eql(u8, rule_tag, "cachedir.tag")) "marker" else "tag", rule_tag }),
                     });
                     continue;
                 }
@@ -5878,6 +5921,55 @@ const CandidateBuilder = struct {
         }
     }
 };
+
+fn baseName(path: []const u8) []const u8 {
+    const slash = std.mem.findScalarLast(u8, path, '/') orelse return path;
+    return path[slash + 1 ..];
+}
+
+/// `cacheDirTagged` tells whether the folder at `dir_path` carries a
+/// CACHEDIR.TAG file — the convention that names a cache directory
+/// whatever it is called. Checked here, at cleanup time, so the scan
+/// never pays for it.
+fn cacheDirTagged(arena: std.mem.Allocator, dir_path: []const u8) bool {
+    const marker = std.fmt.allocPrintSentinel(
+        arena,
+        "{s}/" ++ classify.cachedir_tag,
+        .{dir_path},
+        0,
+    ) catch {
+        return false;
+    };
+
+    const status = platform.statPath(marker) orelse {
+        return false;
+    };
+    return !status.is_folder;
+}
+
+/// `hasManifest` tells whether the folder at `dir_path` holds a project
+/// manifest: the proof that a `build` or `target` beside it is output
+/// rather than a folder that merely shares the name.
+fn hasManifest(arena: std.mem.Allocator, dir_path: []const u8) bool {
+    for (classify.manifest_names) |name| {
+        const candidate = std.fmt.allocPrintSentinel(
+            arena,
+            "{s}/{s}",
+            .{ dir_path, name },
+            0,
+        ) catch {
+            return false;
+        };
+
+        if (platform.statPath(candidate)) |status| {
+            if (!status.is_folder) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
 
 fn tagsContain(tags_value: []const u8, tag_name: []const u8) bool {
     var tags = std.mem.tokenizeScalar(u8, tags_value, ',');
