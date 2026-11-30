@@ -245,10 +245,21 @@ pub const never_touch = [_][]const u8{
 
 /// `neverTouch` tells whether an absolute path is inside a store the
 /// cleanup engine refuses regardless of policy — the immune system's
-/// data layer, complementing removal.zig's path guards.
+/// data layer, complementing removal.zig's path guards. The store
+/// directory named exactly is as untouchable as everything under it:
+/// `~/.ollama` itself refuses, not only `~/.ollama/models/…`.
 pub fn neverTouch(path: []const u8) bool {
     for (never_touch) |fragment| {
         if (std.mem.indexOf(u8, path, fragment) != null) {
+            return true;
+        }
+
+        // A fragment like "/.ollama/" also answers for the folder it
+        // names — but only at the end of the path, so `~/.ollama2`
+        // stays unflagged.
+        if (fragment[fragment.len - 1] == '/' and
+            std.mem.endsWith(u8, path, fragment[0 .. fragment.len - 1]))
+        {
             return true;
         }
     }
@@ -281,10 +292,12 @@ test "files announce by suffix" {
 
 test "never touch catches stores inside deeper paths" {
     try testing.expect(neverTouch("/home/u/.ollama/models/x"));
+    try testing.expect(neverTouch("/home/u/.ollama")); // the store itself
     try testing.expect(neverTouch("/home/u/.config/diskview/policy.conf"));
     try testing.expect(neverTouch("/home/u/.mozilla/firefox/abc/Cookies"));
     try testing.expect(!neverTouch("/home/u/Documents/notes.txt"));
     try testing.expect(!neverTouch("/home/u/.cache/npm/_cacache/x"));
+    try testing.expect(!neverTouch("/home/u/.ollama2/lookalike")); // not the store
 }
 
 test "every tag exposes a name and risk" {

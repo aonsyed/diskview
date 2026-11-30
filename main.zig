@@ -153,6 +153,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return cmdReport(arena, init, args[2..]);
         }
 
+        if (std.mem.eql(u8, subcommand, "explain")) {
+            return cmdExplain(arena, init, args[2..]);
+        }
+
         if (std.mem.eql(u8, subcommand, "config")) {
             return cmdConfig(arena, init, args[2..]);
         }
@@ -391,6 +395,9 @@ const help_text = std.fmt.comptimePrint(
     \\                        totals from one scan, auto-cleanable and
     \\                        report-only side by side. Flags: --root DIR,
     \\                        --json.
+    \\  explain PATH...       Every layer's verdict on a path — guard,
+    \\                        never-touch, policy, owner probe — and what
+    \\                        clean would do with it. No scan, no changes.
     \\  clean                 Policy-driven cleanup of what classifies as
     \\                        auto-cleanable (caches, build output, logs,
     \\                        dependency stores) under the policy file.
@@ -399,7 +406,10 @@ const help_text = std.fmt.comptimePrint(
     \\                        --dry-run (plan only, even after --yes).
     \\                        Prints the plan and asks by default; --yes
     \\                        executes; without --yes on a non-terminal it
-    \\                        refuses.
+    \\                        refuses. Two phases: --plan-out FILE writes
+    \\                        the plan for review, and --execute FILE
+    \\                        --yes runs exactly what was reviewed — the
+    \\                        policy may not have changed since.
     \\  rm PATH...            Remove the named paths. Guards and deny rules
     \\                        still apply. Trash by default, --permanent
     \\                        for real deletion, --trash to say so
@@ -4652,19 +4662,11 @@ fn cmdRm(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const
     const mode: config.CleanMode = if (permanent) .permanent else settings.clean_mode;
 
     // The deny half of the policy applies to `rm` too: a path the policy
-    // blacklists never goes, whatever the command line says.
-    const policy_path = try paths.policy_file(arena);
-    const policy: ?config.Policy = blk: {
-        const loaded = config.Policy.load(arena, policy_path, paths.home) catch |err| switch (err) {
-            error.OpenFailed => null,
-            error.BadConfig => {
-                printToStderr("diskview: policy {s} is invalid; refusing to delete\n", .{policy_path});
-                std.process.exit(1);
-            },
-            else => return err,
-        };
-        break :blk loaded;
-    };
+    // blacklists never goes, whatever the command line says — and the
+    // admin floor's denies ride on top, since they cannot be talked
+    // out of by any user rule.
+    const rm_effective = try effectivePolicy(arena, paths, null, "rm");
+    const policy: ?config.Policy = rm_effective.policy;
 
     // One guard for the whole batch: root "/" makes Guard.check's
     // under-root rule pass-through (checkAnywhere did the real
@@ -4917,6 +4919,66 @@ fn envPosix(init: std.process.Init.Minimal, name: []const u8) ?[:0]const u8 {
     return value;
 }
 
+/// `floorPath` names the admin-owned policy floor: `/etc` on the POSIX
+/// systems, ProgramData on Windows — the one place a user's rules can
+/// never overrule. Null when the platform has no base to put it in.
+fn floorPath(arena: std.mem.Allocator) ?[:0]const u8 {
+    if (builtin.os.tag == .windows) {
+        const program_data = platform.variable("PROGRAMDATA") orelse return null;
+        return std.fmt.allocPrintSentinel(arena, "{s}\\diskview\\policy.deny", .{program_data}, 0) catch null;
+    }
+
+    return "/etc/diskview/policy.deny";
+}
+
+const EffectivePolicy = struct {
+    policy: config.Policy,
+    path: [:0]const u8,
+    floor_applied: bool,
+};
+
+/// `effectivePolicy` loads the user's policy — file, or the narrow
+/// built-in default — and layers the admin floor's denies underneath
+/// it. Deny wins within one file; the floor makes deny win across
+/// files. A floor that tries to grant anything refuses the run.
+fn effectivePolicy(
+    arena: std.mem.Allocator,
+    paths: config.PathSet,
+    policy_arg: ?[]const u8,
+    comptime verb: []const u8,
+) !EffectivePolicy {
+    const policy_path = if (policy_arg) |pa| try arena.dupeZ(u8, pa) else try paths.policy_file(arena);
+    const user = config.Policy.load(arena, policy_path, paths.home) catch |err| switch (err) {
+        error.OpenFailed => config.Policy{ .allow_tags = &.{ "cache", "build" } },
+        error.BadConfig => {
+            printToStderr("diskview: policy {s} is invalid; " ++ verb ++ " refuses to run\n", .{policy_path});
+            std.process.exit(1);
+        },
+        else => return err,
+    };
+
+    if (floorPath(arena)) |floor| {
+        const floor_policy = config.Policy.loadFloor(arena, floor, paths.home) catch |err| switch (err) {
+            error.OpenFailed => null,
+            error.BadConfig => {
+                printToStderr("diskview: the policy floor {s} is invalid; refusing to run\n", .{floor});
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+
+        if (floor_policy) |f| {
+            return .{
+                .policy = try config.mergeFloors(arena, user, f),
+                .path = policy_path,
+                .floor_applied = true,
+            };
+        }
+    }
+
+    return .{ .policy = user, .path = policy_path, .floor_applied = false };
+}
+
 /// `recordScanHistory` appends one scan line to the history JSONL: what
 /// this root held at this moment, so `diskview history` can chart it.
 /// A failed append is silent — history must never break a scan.
@@ -5112,6 +5174,192 @@ fn writeTagTotalsJson(out: *std.Io.Writer, totals: []const TagTotals) !void {
     try out.writeAll("]");
 }
 
+// ─── The Two-Phase Plan ───────────────────────────────────────────────────
+//
+// Unattended and careful don't have to be opposites: `clean --plan-out`
+// writes the plan a review can read, and `clean --execute plan.json
+// --yes` runs exactly what was written — nothing discovered since, and
+// only while the policy that produced the plan still hashes the same.
+// A plan path that no longer evaluates as a candidate is skipped, not
+// forced: the plan is a limit, never an override.
+
+/// `policyFingerprint` hashes the policy file's exact bytes. A plan
+/// carries its author's fingerprint, and execution refuses when the
+/// file has changed since — the rules the human reviewed are the rules
+/// that run.
+fn policyFingerprint(policy_path: [:0]const u8) u64 {
+    const contents = platform.mapFile(policy_path) catch return 0;
+    defer platform.unmapFile(contents);
+    return std.hash.Wyhash.hash(0, contents);
+}
+
+fn fingerprintHex(fingerprint: u64, buffer: *[16]u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "{x:0>16}", .{fingerprint}) catch unreachable;
+}
+
+const CleanPlan = struct {
+    root: []const u8,
+    policy_hash: []const u8,
+    paths: []const []const u8,
+};
+
+/// `readJsonStringAt` reads the JSON string whose opening quote sits at
+/// `start`, decoding the escapes `writeJsonString` writes: `\"`,
+/// `\\`, and `\uXXXX` for the control bytes.
+fn readJsonStringAt(arena: std.mem.Allocator, contents: []const u8, start: usize) !struct { value: []const u8, end: usize } {
+    if (start >= contents.len or contents[start] != '"') {
+        return error.BadPlan;
+    }
+
+    var index = start + 1;
+    var out: std.ArrayList(u8) = .empty;
+
+    while (index < contents.len) {
+        const byte = contents[index];
+
+        if (byte == '"') {
+            return .{ .value = try out.toOwnedSlice(arena), .end = index + 1 };
+        }
+
+        if (byte != '\\') {
+            try out.append(arena, byte);
+            index += 1;
+            continue;
+        }
+
+        index += 1;
+        if (index >= contents.len) return error.BadPlan;
+
+        switch (contents[index]) {
+            '"' => try out.append(arena, '"'),
+            '\\' => try out.append(arena, '\\'),
+            '/' => try out.append(arena, '/'),
+            'n' => try out.append(arena, '\n'),
+            't' => try out.append(arena, '\t'),
+            'r' => try out.append(arena, '\r'),
+            'u' => {
+                if (index + 4 >= contents.len) return error.BadPlan;
+                const hex = std.fmt.parseInt(u16, contents[index + 1 .. index + 5], 16) catch return error.BadPlan;
+                if (hex < 0x80) {
+                    try out.append(arena, @intCast(hex));
+                } else {
+                    try out.appendSlice(arena, DisplayedName.replacement);
+                }
+                index += 4;
+            },
+            else => return error.BadPlan,
+        }
+
+        index += 1;
+    }
+
+    return error.BadPlan;
+}
+
+/// `parseCleanPlan` reads back what `--plan-out` wrote. The format is
+/// ours — one line, fields in a fixed order — so the parser walks it
+/// in place, no JSON library.
+fn parseCleanPlan(arena: std.mem.Allocator, contents: []const u8) !CleanPlan {
+    const root_key = "\"root\":\"";
+    const root_at = std.mem.indexOf(u8, contents, root_key) orelse return error.BadPlan;
+    const root_str = try readJsonStringAt(arena, contents, root_at + root_key.len - 1);
+
+    const hash_key = "\"policy_hash\":\"";
+    const hash_at = std.mem.indexOf(u8, contents, hash_key) orelse return error.BadPlan;
+    const hash_str = try readJsonStringAt(arena, contents, hash_at + hash_key.len - 1);
+
+    const list_key = "\"candidates\":[";
+    const list_at = std.mem.indexOf(u8, contents, list_key) orelse return error.BadPlan;
+
+    var path_list: std.ArrayList([]const u8) = .empty;
+    var index = list_at + list_key.len;
+
+    while (true) {
+        const obj_key = "{\"bytes\":";
+        const obj_at = std.mem.indexOfPos(u8, contents, index, obj_key) orelse break;
+
+        // bytes: digits, then the comma.
+        var cursor = obj_at + obj_key.len;
+        const bytes_start = cursor;
+        while (cursor < contents.len and contents[cursor] >= '0' and contents[cursor] <= '9') : (cursor += 1) {}
+        if (cursor == bytes_start) return error.BadPlan;
+
+        const tag_key = ",\"tag\":\"";
+        const tag_at = std.mem.indexOfPos(u8, contents, cursor, tag_key) orelse return error.BadPlan;
+        const tag_str = try readJsonStringAt(arena, contents, tag_at + tag_key.len - 1);
+
+        const path_key = ",\"path\":\"";
+        const path_at = std.mem.indexOfPos(u8, contents, tag_str.end, path_key) orelse return error.BadPlan;
+        const path_str = try readJsonStringAt(arena, contents, path_at + path_key.len - 1);
+
+        // The path is the last field, so its closing quote is followed
+        // by the object's `}`.
+        if (path_str.end >= contents.len or contents[path_str.end] != '}') {
+            return error.BadPlan;
+        }
+
+        try path_list.append(arena, path_str.value);
+        index = path_str.end + 1;
+
+        if (index < contents.len and contents[index] == ']') {
+            break;
+        }
+    }
+
+    return .{
+        .root = root_str.value,
+        .policy_hash = hash_str.value,
+        .paths = try path_list.toOwnedSlice(arena),
+    };
+}
+
+/// `writeCleanPlanFile` writes the plan atomically: a scratch file next
+/// to the destination, renamed over it, the way snapshots save.
+fn writeCleanPlanFile(
+    arena: std.mem.Allocator,
+    plan_path: []const u8,
+    root_path: []const u8,
+    ts: i64,
+    hash_hex: []const u8,
+    mode: config.CleanMode,
+    candidates: []const CleanCandidate,
+) !void {
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const w = &body.writer;
+
+    try w.writeAll("{\"root\":");
+    try writeJsonString(w, root_path);
+    try w.print(",\"ts\":{d},\"policy_hash\":", .{ts});
+    try writeJsonString(w, hash_hex);
+    try w.print(",\"mode\":\"{s}\",\"candidates\":[", .{@tagName(mode)});
+
+    for (candidates, 0..) |candidate, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{{\"bytes\":{d},\"tag\":", .{candidate.bytes});
+        try writeJsonString(w, candidate.tag.name());
+        try w.writeAll(",\"path\":");
+        try writeJsonString(w, candidate.path);
+        try w.writeAll("}");
+    }
+
+    try w.writeAll("]}\n");
+
+    const tmp_path = try std.fmt.allocPrintSentinel(arena, "{s}.{d}.tmp", .{ plan_path, platform.processId() }, 0);
+    const plan_z = try arena.dupeZ(u8, plan_path);
+
+    _ = platform.removeFile(tmp_path);
+    const fd = try platform.createFile(tmp_path);
+    defer platform.close(fd);
+    errdefer _ = platform.removeFile(tmp_path);
+
+    var buffer: [64 * 1024]u8 = undefined;
+    var file_writer: FileWriter = .init(fd, &buffer);
+    try file_writer.interface.writeAll(body.written());
+    try file_writer.interface.flush();
+
+    try platform.rename(tmp_path, plan_z);
+}
+
 // ─── clean ────────────────────────────────────────────────────────────────
 
 const CleanCandidate = struct {
@@ -5130,6 +5378,8 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     var policy_arg: ?[]const u8 = null;
     var tags_filter: ?[]const u8 = null;
     var min_age_arg: ?[]const u8 = null;
+    var plan_out_arg: ?[]const u8 = null;
+    var execute_arg: ?[]const u8 = null;
     var index: usize = 0;
 
     while (index < args.len) : (index += 1) {
@@ -5143,7 +5393,17 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
         else if (std.mem.eql(u8, arg, "--policy")) { index += 1; policy_arg = args[index]; }
         else if (std.mem.eql(u8, arg, "--tags")) { index += 1; tags_filter = args[index]; }
         else if (std.mem.eql(u8, arg, "--min-age")) { index += 1; min_age_arg = args[index]; }
+        else if (std.mem.eql(u8, arg, "--plan-out")) { index += 1; plan_out_arg = args[index]; }
+        else if (std.mem.eql(u8, arg, "--execute")) { index += 1; execute_arg = args[index]; }
         else { exitWithError("unknown clean flag '{s}'", .{arg}); }
+    }
+
+    if (plan_out_arg != null and execute_arg != null) {
+        exitWithError("clean: --plan-out writes a plan and --execute runs one; not at once", .{});
+    }
+
+    if (as_json and execute_arg != null) {
+        exitWithError("clean: --json describes a plan; --execute reports in plain text", .{});
     }
 
     const paths = try pathSetFor(arena, init);
@@ -5151,15 +5411,9 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
 
     const mode: config.CleanMode = if (permanent) .permanent else settings.clean_mode;
 
-    const policy_path = if (policy_arg) |pa| try arena.dupeZ(u8, pa) else try paths.policy_file(arena);
-    const policy = config.Policy.load(arena, policy_path, paths.home) catch |err| switch (err) {
-        error.OpenFailed => config.Policy{ .allow_tags = &.{ "cache", "build" } },
-        error.BadConfig => {
-            printToStderr("diskview: policy {s} is invalid; clean refuses to run\n", .{policy_path});
-            std.process.exit(1);
-        },
-        else => return err,
-    };
+    const effective = try effectivePolicy(arena, paths, policy_arg, "clean");
+    const policy = effective.policy;
+    const policy_path = effective.path;
 
     const home = homeDirectory(init) orelse "/tmp";
     const scan_root = root_arg orelse home;
@@ -5230,6 +5484,71 @@ fn cmdClean(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []co
     }
 
     try builder.discover(root, &policy, tags_filter, cli_min_age, &settings, @intCast(unixSeconds()), &candidates);
+
+    // ── The Two Phases ──
+    //
+    // Writing the plan ends the run: nothing was removed, and the
+    // fingerprint inside says which policy produced it. Executing one
+    // intersects the file with a fresh discovery — a plan path the
+    // disk or the policy no longer agrees to is dropped, never forced.
+    const fingerprint = policyFingerprint(policy_path);
+    var fingerprint_buffer: [16]u8 = undefined;
+    const hash_hex = fingerprintHex(fingerprint, &fingerprint_buffer);
+
+    if (plan_out_arg) |plan_out| {
+        writeCleanPlanFile(arena, plan_out, root_path, unixSeconds(), hash_hex, mode, candidates.items) catch |err| {
+            exitWithError("can't write the plan {s}: {t}", .{ plan_out, err });
+        };
+        printToStderr("diskview: plan with {d} candidate(s) written to {s}\n", .{ candidates.items.len, plan_out });
+        printToStderr("diskview: review it, then run: diskview clean --execute {s} --yes\n", .{plan_out});
+        return;
+    }
+
+    if (execute_arg) |plan_file| {
+        const plan_z = try arena.dupeZ(u8, plan_file);
+        const contents = platform.mapFile(plan_z) catch {
+            exitWithError("can't read the plan {s}", .{plan_file});
+        };
+        defer platform.unmapFile(contents);
+
+        const plan = parseCleanPlan(arena, contents) catch {
+            exitWithError("{s} is not a plan diskview wrote", .{plan_file});
+        };
+
+        if (!std.mem.eql(u8, plan.policy_hash, hash_hex)) {
+            exitWithError("the policy changed since {s} was written; write the plan again with --plan-out", .{plan_file});
+        }
+
+        if (!std.mem.eql(u8, plan.root, root_path)) {
+            exitWithError("the plan is for root {s}, not {s}", .{ plan.root, root_path });
+        }
+
+        var kept: std.ArrayList(CleanCandidate) = .empty;
+        for (candidates.items) |candidate| {
+            for (plan.paths) |plan_path| {
+                if (std.mem.eql(u8, plan_path, candidate.path)) {
+                    try kept.append(arena, candidate);
+                    break;
+                }
+            }
+        }
+
+        const dropped = plan.paths.len - kept.items.len;
+        printToStderr("diskview: plan {s}: {d} path(s), {d} still candidates, {d} dropped (changed, aged, or refused since)\n", .{
+            plan_file,
+            plan.paths.len,
+            kept.items.len,
+            dropped,
+        });
+
+        if (kept.items.len == 0) {
+            printToStderr("diskview: nothing from the plan is left to remove\n", .{});
+            return;
+        }
+
+        candidates.clearRetainingCapacity();
+        try candidates.appendSlice(arena, kept.items);
+    }
 
     if (as_json) {
         var body: std.Io.Writer.Allocating = .init(arena);
@@ -5811,6 +6130,167 @@ fn cmdReport(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []c
     try writeAll(1, body.written());
 }
 
+// ─── explain ──────────────────────────────────────────────────────────────
+
+/// `tagAlongPath` answers what a path would be tagged, without a scan:
+/// walk its components from the root, each name announcing its kind the
+/// way `classifyTree` hears it, children inheriting unless they announce
+/// their own. The component that named the tag comes back for the
+/// report.
+fn tagAlongPath(path: []const u8, is_dir: bool) struct { tag: classify.Tag, named_by: []const u8 } {
+    var tag = classify.Tag.other;
+    var named_by: []const u8 = "";
+
+    var rest = path;
+
+    while (rest.len > 0) {
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        const component = rest[0..slash];
+        rest = if (slash < rest.len) rest[slash + 1 ..] else "";
+
+        if (component.len == 0) {
+            continue; // The leading separator.
+        }
+
+        const is_last = rest.len == 0;
+        const own = if (is_last and !is_dir)
+            classify.tagForFile(component)
+        else
+            classify.tagForFolder(component);
+
+        if (own) |found| {
+            tag = found;
+            named_by = component;
+        } else if (!classify.inherits(tag)) {
+            tag = .other;
+        }
+    }
+
+    return .{ .tag = tag, .named_by = named_by };
+}
+
+/// `diskview explain PATH` is how a policy author debugs: one path, no
+/// scan, every layer's verdict on it — the guard, the never-touch list,
+/// the policy's allow and deny rules, the owner probe, and the word on
+/// what `clean --yes` would do with it. Nothing is removed.
+fn cmdExplain(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
+    if (args.len == 0) {
+        exitWithError("usage: diskview explain PATH...", .{});
+    }
+
+    const paths = try pathSetFor(arena, init);
+    const effective = try effectivePolicy(arena, paths, null, "explain");
+    const policy = effective.policy;
+
+    const home = homeDirectory(init);
+    const guard = try arena.create(removal.Guard);
+    guard.* = .{
+        .root_path = "/",
+        .home_path = home,
+        .mount = platform.Mount.of(platform.statPath("/") orelse {
+            exitWithError("can't stat the filesystem root", .{});
+        }),
+    };
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const out = &body.writer;
+
+    for (args) |raw| {
+        try out.print("{s}\n", .{raw});
+
+        const resolved = platform.realPath(arena, raw) catch |err| switch (err) {
+            error.FileNotFound => {
+                try out.writeAll("  on disk:    not found (nothing to explain)\n\n");
+                continue;
+            },
+            else => {
+                try out.print("  on disk:    unreadable: {t}\n\n", .{err});
+                continue;
+            },
+        };
+
+        const status = platform.statPath(resolved);
+        const is_dir = if (status) |s| s.is_folder else true;
+
+        try out.writeAll("  on disk:    ");
+        if (status) |s| {
+            try out.print("{s}, ", .{if (s.is_folder) "folder" else "file"});
+            try humanSizeInto(out, s.size);
+            try out.writeAll("\n");
+        } else {
+            try out.writeAll("present but unreadable\n");
+        }
+
+        const named = tagAlongPath(resolved, is_dir);
+        try out.print("  tag:        {s}", .{named.tag.name()});
+        if (named.named_by.len > 0) {
+            try out.print(" (named by \"{s}\")", .{named.named_by});
+        } else {
+            try out.writeAll(" (nothing in the path names a kind)");
+        }
+        if (named.tag.auto_cleanable()) {
+            try out.writeAll(", auto-cleanable");
+        }
+        try out.writeAll("\n");
+
+        var refused = false;
+
+        if (classify.neverTouch(resolved)) {
+            try out.writeAll("  never-touch: YES — no policy reaches this store\n");
+            refused = true;
+        } else {
+            try out.writeAll("  never-touch: no\n");
+        }
+
+        var refusal: ?removal.Refusal = null;
+        if (!classify.neverTouch(resolved)) {
+            refusal = guard.checkAnywhere(resolved, is_dir, false);
+        }
+        if (refusal) |r| {
+            try out.print("  guard:      REFUSED — {s}\n", .{r.text()});
+            refused = true;
+        } else {
+            try out.writeAll("  guard:      no objection\n");
+        }
+
+        const tag_name = named.tag.name();
+        if (policy.denies(resolved, tag_name)) {
+            try out.writeAll("  policy:     DENIED (a deny rule matches)\n");
+            refused = true;
+        } else if (policy.allows(resolved, tag_name)) {
+            if (named.tag.auto_cleanable()) {
+                try out.print("  policy:     allowed (tag {s} is in the allow rules)\n", .{tag_name});
+            } else {
+                try out.print("  policy:     tag {s} matched, but it is report-only — clean never takes it on its own\n", .{tag_name});
+                refused = true;
+            }
+        } else {
+            try out.writeAll("  policy:     not allowed (no rule matches this path or tag)\n");
+            refused = true;
+        }
+
+        const owner = probe.ownerFor(arena, resolved) catch null;
+        if (owner) |o| {
+            const busy = probe.ownerBusy(o);
+            if (busy) {
+                try out.writeAll("  owner:      its app is running — a candidate would be SKIPPED\n");
+            } else {
+                try out.writeAll("  owner:      known, not running\n");
+            }
+        } else {
+            try out.writeAll("  owner:      no known app owns this path\n");
+        }
+
+        if (refused) {
+            try out.writeAll("  verdict:    clean would leave it alone\n\n");
+        } else {
+            try out.writeAll("  verdict:    a candidate — diskview clean --yes would remove it\n\n");
+        }
+    }
+
+    try writeAll(1, body.written());
+}
+
 fn cmdConfig(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []const [:0]const u8) !void {
     const paths = try pathSetFor(arena, init);
 
@@ -5950,6 +6430,28 @@ fn cmdConfig(arena: std.mem.Allocator, init: std.process.Init.Minimal, args: []c
         });
     } else {
         try out.print("policy:      {s} — none; the built-in default allows cache and build tags only\n", .{policy_path});
+    }
+
+    // The admin floor, when this machine has one: what no user rule can
+    // reach, however the user's own file reads.
+    if (floorPath(arena)) |floor| {
+        const floor_loaded = config.Policy.loadFloor(arena, floor, paths.home) catch |err| switch (err) {
+            error.OpenFailed => null,
+            error.BadConfig => {
+                try out.print("policy floor: {s} — INVALID, every removal command refuses to run\n", .{floor});
+                try writeAll(1, body.written());
+                return;
+            },
+            else => return err,
+        };
+
+        if (floor_loaded) |f| {
+            try out.print("policy floor: {s} — {d} deny tags, {d} deny paths (denies no user rule can overrule)\n", .{
+                floor,
+                f.deny_tags.len,
+                f.deny_paths.len,
+            });
+        }
     }
 
     try writeAll(1, body.written());

@@ -465,9 +465,101 @@ pub const Policy = struct {
         const contents = try readWholeFile(path);
         return parsePolicy(allocator, contents, home);
     }
+
+    /// Loads the admin floor file: null when absent, refuse when it
+    /// tries to grant anything.
+    pub fn loadFloor(allocator: std.mem.Allocator, path: [:0]const u8, home: []const u8) !?Policy {
+        const contents = try readWholeFile(path);
+        return try parseFloorPolicy(allocator, contents, home);
+    }
 };
 
 pub const PolicyError = error{ BadConfig, OutOfMemory };
+
+/// `parseFloorPolicy` reads the admin-owned floor file
+/// (`/etc/diskview/policy.deny`): deny rules only. An `allow` in the
+/// floor is refused, loudly — the floor is the one file a user cannot
+/// write, and it must never become a backdoor that grants anything.
+pub fn parseFloorPolicy(allocator: std.mem.Allocator, contents: []const u8, home: []const u8) PolicyError!Policy {
+    var deny_tags: std.ArrayList([]const u8) = .empty;
+    var deny_paths: std.ArrayList([]const u8) = .empty;
+
+    errdefer {
+        for (deny_tags.items) |item| allocator.free(item);
+        for (deny_paths.items) |item| allocator.free(item);
+        deny_tags.deinit(allocator);
+        deny_paths.deinit(allocator);
+    }
+
+    var lines = std.mem.splitScalar(u8, contents, '\n');
+
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#' or line[0] == ';') {
+            continue;
+        }
+
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const verb = words.next() orelse return error.BadConfig;
+
+        if (!std.mem.eql(u8, verb, "deny")) {
+            return error.BadConfig; // The floor denies; it never grants.
+        }
+
+        const kind = words.next() orelse return error.BadConfig;
+        const value = std.mem.trim(u8, words.rest(), " \t");
+        if (value.len == 0) {
+            return error.BadConfig;
+        }
+
+        if (std.mem.eql(u8, kind, "tag")) {
+            var tags = std.mem.tokenizeScalar(u8, value, ',');
+            while (tags.next()) |tag_raw| {
+                const tag = std.mem.trim(u8, tag_raw, " \t");
+                if (tag.len == 0) {
+                    return error.BadConfig;
+                }
+                try deny_tags.append(allocator, try allocator.dupe(u8, tag));
+            }
+            continue;
+        }
+
+        if (std.mem.eql(u8, kind, "path")) {
+            try deny_paths.append(allocator, try expandHome(allocator, value, home));
+            continue;
+        }
+
+        return error.BadConfig;
+    }
+
+    return .{
+        .deny_tags = try deny_tags.toOwnedSlice(allocator),
+        .deny_paths = try deny_paths.toOwnedSlice(allocator),
+    };
+}
+
+/// `mergeFloors` layers the admin floor's denies under the user's
+/// policy. Deny wins inside one file already; this makes deny win
+/// across files: what the floor denies, no user rule can reach.
+pub fn mergeFloors(allocator: std.mem.Allocator, user: Policy, floor: ?Policy) !Policy {
+    const f = floor orelse return user;
+
+    var deny_tags: std.ArrayList([]const u8) = .empty;
+    var deny_paths: std.ArrayList([]const u8) = .empty;
+    try deny_tags.appendSlice(allocator, user.deny_tags);
+    try deny_paths.appendSlice(allocator, user.deny_paths);
+    try deny_tags.appendSlice(allocator, f.deny_tags);
+    try deny_paths.appendSlice(allocator, f.deny_paths);
+
+    return .{
+        .allow_tags = user.allow_tags,
+        .deny_tags = try deny_tags.toOwnedSlice(allocator),
+        .allow_paths = user.allow_paths,
+        .deny_paths = try deny_paths.toOwnedSlice(allocator),
+        .min_age_seconds = user.min_age_seconds,
+        .mode = user.mode,
+    };
+}
 
 pub fn parsePolicy(allocator: std.mem.Allocator, contents: []const u8, home: []const u8) PolicyError!Policy {
     var policy: Policy = .{};
@@ -759,6 +851,43 @@ test "policy parse: tags, paths, deny wins" {
     try testing.expect(policy.decides("/home/u/scratch/tmp/old", "other"));
     // No rule: not allowed.
     try testing.expect(!policy.decides("/home/u/Documents/thesis.pdf", "docs"));
+}
+
+test "policy floor: deny-only, merged under the user's file" {
+    const allocator = testing.allocator;
+
+    const floor = try parseFloorPolicy(allocator, "deny tag models\ndeny path /var/lib/docker/**\n", "/h");
+    defer {
+        for (floor.deny_tags) |item| allocator.free(item);
+        for (floor.deny_paths) |item| allocator.free(item);
+        allocator.free(floor.deny_tags);
+        allocator.free(floor.deny_paths);
+    }
+
+    // The floor grants nothing: its allow halves are empty by type.
+    try testing.expectEqual(@as(usize, 0), floor.allow_tags.len);
+    try testing.expectEqual(@as(usize, 0), floor.allow_paths.len);
+
+    // The user allows models; the floor denies them, and deny wins.
+    const user = Policy{ .allow_tags = &.{ "cache", "models" } };
+    var merged = try mergeFloors(allocator, user, floor);
+    defer {
+        allocator.free(merged.deny_tags);
+        allocator.free(merged.deny_paths);
+    }
+
+    try testing.expect(merged.allow_tags.len == 2); // the user's allows stand
+    try testing.expect(!merged.decides("/home/u/.ollama/x", "models")); // the floor stops it
+    try testing.expect(merged.decides("/home/u/Caches/x", "cache")); // untouched
+    try testing.expect(!merged.decides("/var/lib/docker/overlay/x", "cache"));
+}
+
+test "policy floor: any grant refuses" {
+    const allocator = testing.allocator;
+    try testing.expectError(error.BadConfig, parseFloorPolicy(allocator, "allow tag cache\n", "/h"));
+    try testing.expectError(error.BadConfig, parseFloorPolicy(allocator, "mode permanent\n", "/h"));
+    try testing.expectError(error.BadConfig, parseFloorPolicy(allocator, "deny\n", "/h"));
+    try testing.expectError(error.BadConfig, parseFloorPolicy(allocator, "nonsense\n", "/h"));
 }
 
 test "policy parse: garbage refuses" {
