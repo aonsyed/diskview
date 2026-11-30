@@ -16,12 +16,14 @@ const std = @import("std");
 /// The release binary was 166 KiB (x86-64 Linux, Zig 0.16) when this limit
 /// was set upstream, and grew with what the tool gained: 262 KiB on macOS
 /// with the removal flow, 366 KiB on Linux, where the io_uring reader and
-/// the wider standard library live, 441 KiB with the cleanup engine, and
-/// past 512 KiB with report, explain, the two-phase plan, the policy
-/// floor, incremental rescans, the hash-chained history and the metrics
-/// endpoint. The limit stays so growth has to argue for itself; the
-/// platforms legitimately differ.
-const release_size_max = 640 * 1024;
+/// the wider standard library live, and past 512 KiB with report, explain,
+/// the two-phase plan, the policy floor, incremental rescans, the
+/// hash-chained history and the metrics endpoint. The platforms differ
+/// legitimately — the same source is 529 KiB on aarch64 Linux and 675 KiB
+/// on x86-64 Linux — so the limit is set by the largest, and a limit set
+/// from one platform's number fails the next one's build (it did). The
+/// limit stays so growth has to argue for itself.
+const release_size_max = 768 * 1024;
 
 pub fn build(b: *std.Build) void {
     // `--release` would only pick a mode for the default build; the release
